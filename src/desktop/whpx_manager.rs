@@ -710,7 +710,10 @@ mod tests {
         existing.ssh_user = "redroid".into();
         existing.write(&dir.path().join("profile.json"))?;
         let scanned = scan_whpx_directory(dir.path())?;
-        assert_eq!(scanned.profile_path, dir.path().join("profile.json"));
+        assert_eq!(
+            scanned.profile_path,
+            simplify_path(fs::canonicalize(dir.path())?).join("profile.json")
+        );
         assert_eq!(scanned.profile.crosvm, PathBuf::from("crosvm\\crosvm.exe"));
         assert_eq!(scanned.profile.gfxstream_directory, PathBuf::from("crosvm"));
         assert_eq!(scanned.profile.angle_directory, PathBuf::from("angle"));

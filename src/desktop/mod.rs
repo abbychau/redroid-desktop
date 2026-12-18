@@ -1795,12 +1795,23 @@ mod tests {
         *state.desktop.borrow_mut() = Some(app);
         unsafe {
             let _ = ShowWindow(window, SW_SHOW);
+            // Keep the test window small enough to grow on a 768 px high CI desktop.
+            let base = 440 * GetDpiForSystem().max(96) as i32 / 96;
+            SetWindowPos(
+                window,
+                None,
+                0,
+                0,
+                base,
+                base,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )?;
         }
 
         let initial = screen_rect(window)?;
         let before = client_rect(preview)?;
         let result = (|| {
-            for (width_delta, height_delta) in [(180, 120), (-80, -80)] {
+            for (width_delta, height_delta) in [(90, 60), (-60, -50)] {
                 unsafe {
                     SetWindowPos(
                         window,

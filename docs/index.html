@@ -90,10 +90,17 @@ pre code { padding: 0; background: none; font-size: inherit; }
 h1 { font-size: clamp(2rem, 3.2vw, 2.65rem); line-height: 1.28; letter-spacing: -.025em; }
 .lead { margin: 20px 0 14px; color: var(--ink-soft); font-size: 17px; line-height: 1.78; }
 .intro-copy > p:not(.kicker):not(.lead):not(.intro-links) { max-width: 62ch; margin: 0; color: var(--ink-soft); font-size: 15.5px; }
-.intro-links { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 22px 0 0; font-size: 14px; }
+.intro-links { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 18px 0 0; font-size: 14px; }
 .intro-links a { padding-bottom: 1px; border-bottom: 1px solid color-mix(in srgb, var(--accent) 45%, transparent); color: var(--accent); font-weight: 600; text-decoration: none; }
 .intro-links a:hover { border-bottom-color: var(--accent-hover); color: var(--accent-hover); }
 .intro-links span { color: var(--rule-strong); }
+.download-block { margin: 22px 0 0; }
+.download-button { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; padding: 9px 14px; border-radius: 2px; background: var(--ink); color: var(--bg); font-size: 14px; font-weight: 600; text-decoration: none; }
+.download-button:hover { background: var(--accent); color: var(--bg); }
+.download-button span { font: 400 11.5px/1.4 var(--font-mono); }
+.download-note { max-width: 66ch; margin: 8px 0 0; color: var(--muted); font-size: 12.5px; line-height: 1.65; }
+.download-note a { color: var(--muted); }
+.download-note a:hover { color: var(--accent); }
 .result-sheet { border: 1px solid var(--rule); border-radius: 2px; background: var(--paper); }
 .sheet-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 11px 16px; border-bottom: 1px solid var(--rule); }
 .sheet-title { margin: 0; color: var(--ink); font: 600 12px/1.5 var(--font-mono); }
@@ -283,7 +290,7 @@ footer { margin-top: 52px; padding: 24px 0 40px; border-top: 1px solid var(--rul
     <a class="site-title" href="#top">reDroid Desktop</a>
     <span class="site-version">v0.1.0</span>
     <nav class="topnav" aria-label="頁面導覽">
-      <a href="#platform">執行方式</a>
+      <a href="#platform">怎麼運作</a>
       <a href="#architecture">架構</a>
       <a href="#boot">啟動流程</a>
       <a href="#graphics">圖形</a>
@@ -301,14 +308,18 @@ footer { margin-top: 52px; padding: 24px 0 40px; border-top: 1px solid var(--rul
       <div class="intro-grid">
         <div class="intro-copy">
           <p class="kicker">Windows 11 / WHPX / crosvm / gfxstream</p>
-          <h1>在 Windows 11 上用 WHPX <span class="nowrap">執行 reDroid 16</span></h1>
-          <p class="lead">reDroid Desktop 是一個以 Rust 與原生 Win32 撰寫的桌面程式。它透過 Windows Hypervisor Platform 啟動 crosvm，在 Debian 13 客體裡用 Docker 執行 reDroid 16；圖形指令由 gfxstream 送往 Windows GPU，預覽畫面則由 scrcpy 嵌入主視窗。</p>
-          <p>執行時期不需要 WSL2、QEMU 或 PowerShell 控制腳本。host 與 guest 的 C/C++ 成品在建置階段產生並包進執行檔，crosvm、核心、initrd、ANGLE 與 VM 磁碟等大型檔案則由設定目錄或簽章 sidecar 提供。</p>
+          <h1>在 Windows 11 上用 WHPX <span class="nowrap">跑 reDroid 16</span></h1>
+          <p class="lead">reDroid Desktop 是 Windows 11 上的原生桌面程式，用 Rust 和 Win32 寫成。它會透過 WHPX 啟動 crosvm，在 Debian 13 客體裡用 Docker 跑 reDroid 16（Android 16）。App 的 Vulkan 與 OpenGL ES 指令交給 Windows GPU 處理，畫面再用 scrcpy 嵌回主視窗。</p>
+          <p>平常使用不用開 WSL2，也不用準備 QEMU 或 PowerShell 控制腳本；啟動、關機、APK 安裝、剪貼簿、快照和設定都在同一個視窗裡。crosvm、核心、initrd、ANGLE 與 VM 磁碟這些大檔案不會包進執行檔，會放在 profile 目錄或由 sidecar 下載。</p>
+          <div class="download-block">
+            <a class="download-button" href="https://github.com/abbychau/redroid-desktop/releases/download/v0.1.0/reDroid-Desktop-0.1.0-windows-x64.zip">下載 Windows x64 ZIP <span>v0.1.0 · 4.17 MiB</span></a>
+            <p class="download-note">ZIP 裡只有桌面程式和 SHA-256 檔；WHPX profile、VM 映像以及 adb.exe／scrcpy.exe 要另外準備。<a href="https://github.com/abbychau/redroid-desktop/releases/tag/v0.1.0">Release 頁面與其他檔案</a></p>
+          </div>
           <p class="intro-links"><a href="#screenshots">實際畫面</a><span aria-hidden="true">/</span><a href="#architecture">系統架構</a><span aria-hidden="true">/</span><a href="#performance">效能量測</a><span aria-hidden="true">/</span><a href="#build">建置與執行</a></p>
         </div>
         <aside class="result-sheet" aria-labelledby="result-title">
           <div class="sheet-head">
-            <p class="sheet-title" id="result-title">packaged release 實測</p>
+            <p class="sheet-title" id="result-title">實測數據（v0.1.0）</p>
             <span>2026-12-18</span>
           </div>
           <dl class="result-list">
@@ -327,20 +338,20 @@ footer { margin-top: 52px; padding: 24px 0 40px; border-top: 1px solid var(--rul
       <div class="shots" id="screenshots">
         <div class="shots-head">
           <h2>實際畫面</h2>
-          <p>Windows 11 上的主視窗與設定對話框，使用實際執行的程式截取。</p>
+          <p>第一張是主視窗顯示 Android 16 的「About phone」，第二張是打開「reDroid 設定」對話框的樣子。</p>
         </div>
         <div class="shots-grid">
           <figure class="shot">
             <a href="screenshots/console.png" target="_blank" rel="noopener" aria-label="開啟主視窗截圖原圖">
               <img src="screenshots/console.png" width="1262" height="1131" loading="lazy" decoding="async" alt="reDroid Desktop 主視窗截圖：Android About phone 頁面嵌入中央預覽區，顯示 Android version 16 與 Build number；底部狀態列顯示 ADB 127.0.0.1:15758 與 Virtio-GPU GFXStream。">
             </a>
-            <figcaption><b>主視窗</b>Android 16「About phone」嵌入中央預覽；狀態列顯示 ADB 位址與 Virtio-GPU GFXStream。</figcaption>
+            <figcaption><b>主視窗</b>Android 的「About phone」直接顯示在中間，下方狀態列會看到 ADB 位址和目前的 Virtio-GPU renderer。</figcaption>
           </figure>
           <figure class="shot">
             <a href="screenshots/settings.png" target="_blank" rel="noopener" aria-label="開啟 reDroid 設定對話框截圖原圖">
               <img src="screenshots/settings.png" width="1262" height="1131" loading="lazy" decoding="async" alt="reDroid 設定對話框截圖：覆蓋在主視窗上，列出 WHPX 設定檔、實例名稱、8200 MiB 記憶體、8 vCPU、64 GiB 儲存、SSH 與 ADB 連接埠、WHPX 更新率與預覽選項。">
             </a>
-            <figcaption><b>reDroid 設定</b>WHPX 設定檔、記憶體、vCPU、連接埠與預覽選項。</figcaption>
+            <figcaption><b>reDroid 設定</b>可以在這裡改 WHPX 設定檔、記憶體、vCPU、連接埠和預覽選項。</figcaption>
           </figure>
         </div>
       </div>
@@ -360,13 +371,13 @@ footer { margin-top: 52px; padding: 24px 0 40px; border-top: 1px solid var(--rul
       <header class="section-head">
         <span class="sec-num" aria-hidden="true">01</span>
         <div>
-          <h2>執行方式與邊界</h2>
-          <p>reDroid 需要 Linux 核心提供的 binder、ashmem 與圖形裝置。這個專案由 WHPX 直接提供 vCPU 與記憶體，crosvm 在 Windows 上提供 VirtIO 裝置，Android 則留在 Debian 客體裡的 Docker 容器中。</p>
+          <h2>怎麼運作</h2>
+          <p>reDroid 需要 Linux 核心的 binder、ashmem 和圖形裝置，沒辦法直接靠 Windows 核心跑。實際做法是讓 WHPX 開一台 Debian 13 客體，crosvm 在 Windows 上把 VirtIO 裝置接好，Android 和 Docker 都放在客體裡。</p>
         </div>
       </header>
       <div class="prose">
-        <p>WHPX 的 RAM 由 crosvm 配置，透過 <code>WHvMapGpaRange</code> 映射給客體；App 寫入 <code>/data</code> 的資料會經過 VirtIO block，最後落到 Windows 上的 raw 檔。控制平面全部在 Windows：Rust 啟動器負責 WHPX 設定、crosvm 生命週期、ADB 驗證、payload／sidecar、快照與診斷；Android 端的套件、截圖、輸入與剪貼簿操作也都由桌面程式經 ADB 發出。</p>
-        <p>host 與 guest 的 C/C++ 成品在 x86_64 WSL2 建置，再嵌入執行檔；目標電腦不需要 WSL2、QEMU、Visual Studio 或 Android NDK 就能執行。</p>
+        <p>WHPX 把 vCPU 和記憶體交給客體，crosvm 用 <code>WHvMapGpaRange</code> 映射 RAM。App 寫到 <code>/data</code> 的資料會走 VirtIO block，最後寫進 Windows 上的 raw 檔。Windows 這邊只跑桌面程式和 <code>crosvm.exe</code>；啟動 VM、等 Android 開機、部署驅動、切換解析度、截圖、剪貼簿和快照，都是桌面程式透過 SSH／ADB 去做的。</p>
+        <p>建置時會用 WSL2 編譯 host 和 guest 的 C/C++ 成品，但這只是開發機的事。跑執行檔的電腦不需要裝 WSL2、QEMU、Visual Studio 或 Android NDK。</p>
       </div>
       <div class="table-wrap" tabindex="0" role="region" aria-label="執行元件表">
         <table class="mono-first">
@@ -381,12 +392,15 @@ footer { margin-top: 52px; padding: 24px 0 40px; border-top: 1px solid var(--rul
           </tbody>
         </table>
       </div>
-      <h3 class="subhead">設計上的限制</h3>
+      <h3 class="subhead">目前限制</h3>
       <ul class="plain-list">
-        <li>所有 VM 與 Android 操作都放在 GUI 內；啟動器不依賴 PowerShell 或 <code>.ps1</code> 控制腳本。</li>
-        <li><code>settings.json</code> 與 WHPX profile 提供 crosvm、gfxstream／ANGLE 目錄、核心、initrd、SSH 金鑰、<code>root_partition_id</code> 與連接埠。程式不寫死特定 Windows 路徑、帳號、GPU 或發行版。</li>
-        <li>大型 VM 映像不進 repo 或 exe，由簽章 sidecar 下載，或從既有 WHPX 目錄匯入；小型 host／guest 圖形成品由 <code>build.rs</code> 嵌入。</li>
-        <li><code>payload/</code>、<code>dist/</code>、<code>target/</code> 與 <code>tools/</code> 都是建置或本機執行產物，列在 <code>.gitignore</code>。</li>
+        <li>只支援 Windows 11 x64 和 WHPX。之前有的 WSL2 直跑與 QEMU microVM 後端已經移除。</li>
+        <li>下載的 ZIP 只有桌面程式。WHPX profile、VM 映像和 VM 磁碟要自備，或提供自己的簽章 sidecar manifest；目前沒有預設的公開映像下載點。</li>
+        <li><code>adb.exe</code> 和 <code>scrcpy.exe</code> 也要自己準備，放在 <code>tools/scrcpy-win64-*</code> 或在設定裡指定路徑；發佈包沒有附。</li>
+        <li>還沒有簽章安裝程式和自動更新，換版本要先手動下載新的 ZIP。</li>
+        <li>一個桌面視窗只對應一份設定和一台 VM，切換到其他實例設定前要先關掉目前的 VM。GUI 管的是 WHPX VM 和 Android，不是通用的 Docker 管理介面。</li>
+        <li>Android 目前用 x86_64 的 reDroid 16 映像，其他 Android 版本、ARM 映像或只帶 ARM 原生程式庫的 App 沒有驗證。</li>
+        <li>GPU 路徑依賴 Windows 的 Vulkan 驅動；目前實機只驗證 NVIDIA 顯示卡，其他 GPU 和驅動還沒測過。</li>
       </ul>
     </div>
   </section>
@@ -397,7 +411,7 @@ footer { margin-top: 52px; padding: 24px 0 40px; border-top: 1px solid var(--rul
         <span class="sec-num" aria-hidden="true">02</span>
         <div>
           <h2>系統架構</h2>
-          <p>控制平面在 Windows 主機，運算平面在 WHPX 客體，GPU 指令跨越 VirtIO GPU ring 送到 Windows renderer，畫面與輸入則走 scrcpy 的 ADB 通道。</p>
+          <p>整個系統可以分成四塊來看：Windows 端負責啟動和控制，WHPX 裡的 Debian 客體負責跑 Android；GPU 指令會跨過 VirtIO GPU ring 回到 Windows renderer，畫面與按鍵則透過 scrcpy 的 ADB 通道進出。</p>
         </div>
       </header>
       <div class="schematic" role="group" aria-label="reDroid Desktop 系統架構圖">
@@ -461,7 +475,7 @@ footer { margin-top: 52px; padding: 24px 0 40px; border-top: 1px solid var(--rul
           </div>
         </div>
       </div>
-      <p class="diagram-note">VirtIO 裝置（GPU、block、net、console）都在 <code>crosvm.exe</code> 內；Windows 端只有 WHPX API 呼叫、gfxstream host renderer 與 scrcpy client。SurfaceFlinger 合成後的畫面由 scrcpy 擷取，經 ADB 送到內嵌子視窗；鍵盤與滑鼠事件反向送回 Android。剪貼簿由桌面以內嵌 dex 經 ADB 橋接，host gfxstream 的掃描視窗則保持隱藏。</p>
+      <p class="diagram-note">VirtIO 的 GPU、block、net、console 都在 <code>crosvm.exe</code> 裡，Windows 端只有 WHPX API、gfxstream host renderer 和 scrcpy client。SurfaceFlinger 合成好的畫面由 scrcpy 抓出來，經 ADB 送進內嵌子視窗，鍵盤和滑鼠再反向送回 Android。剪貼簿由桌面端用內嵌 dex 經 ADB 橋接，host gfxstream 的掃描視窗則保持隱藏。</p>
     </div>
   </section>
 
@@ -471,7 +485,7 @@ footer { margin-top: 52px; padding: 24px 0 40px; border-top: 1px solid var(--rul
         <span class="sec-num" aria-hidden="true">03</span>
         <div>
           <h2>啟動流程</h2>
-          <p>啟動器先整理設定、profile、連接埠、磁碟鎖與 GPU 路徑，再啟動 crosvm。主視窗除了確認 crosvm 程序存在，也會透過 ADB 確認 Android 完成開機、gfxstream 裝置已出現。</p>
+          <p>按下啟動後，桌面程式會把 profile、連接埠、磁碟鎖和 GPU 路徑整理好，再開 crosvm。只看到 <code>crosvm.exe</code> 還不算開機完成，要等 ADB 回報 Android 開機完成、vkjson 裡出現 gfxstream 裝置，才會開始嵌入預覽。</p>
         </div>
       </header>
       <div class="two-col">
@@ -479,37 +493,37 @@ footer { margin-top: 52px; padding: 24px 0 40px; border-top: 1px solid var(--rul
           <li>
             <div>
               <h3>讀取設定與 WHPX profile</h3>
-              <p>從 <code>%LOCALAPPDATA%\reDroid Desktop\settings.json</code> 取得 profile 路徑，再解析其中的相對路徑：crosvm、<code>gfxstream_backend.dll</code> 目錄、ANGLE、raw 磁碟、kernel、initrd、SSH 金鑰與 known_hosts。</p>
+              <p>先讀 <code>%LOCALAPPDATA%\reDroid Desktop\settings.json</code>，拿到 profile 路徑。profile 裡的 crosvm、<code>gfxstream_backend.dll</code>、ANGLE、raw 磁碟、kernel、initrd、SSH 金鑰和 known_hosts 都是相對路徑。</p>
             </div>
           </li>
           <li>
             <div>
               <h3>保留連接埠與磁碟鎖</h3>
-              <p>先確認 loopback 的 SSH／ADB 連接埠可用，再於磁碟旁建立 <code>.redroid.lock</code>，寫入這次實際使用的埠號。VM 存續期間持有此鎖，桌面靠它判斷實例是否仍在執行。</p>
+              <p>確認 127.0.0.1 的 SSH／ADB 埠沒被占用，然後在磁碟旁建立 <code>.redroid.lock</code>，寫入這次使用的埠號。VM 還在跑的時候會一直持有這個鎖，桌面程式靠它判斷實例是否啟動。</p>
             </div>
           </li>
           <li>
             <div>
               <h3>組合 crosvm 命令列</h3>
-              <p>以 <code>run-mp</code> 多程序模式與 <code>--hypervisor whpx</code> 啟動。<code>--gpu</code> 同時提供 gfxstream Vulkan 與 GLES context，並隱藏 host scanout；<code>--block</code> 使用 write-back 與 512-byte logical sector。</p>
+              <p>用 <code>run-mp</code> 模式和 <code>--hypervisor whpx</code> 開 crosvm。<code>--gpu</code> 同時開 gfxstream Vulkan 與 GLES，並把 host scanout 隱藏；<code>--block</code> 走 write-back、512-byte logical sector。</p>
             </div>
           </li>
           <li>
             <div>
               <h3>啟動 crosvm、套用 affinity 並等待服務</h3>
-              <p>crosvm 啟動後，在混合式 P/E-core CPU 上把 process affinity 限制到 performance-core。接著等客體 SSH 可用；必要時以 SCP 部署內嵌的 <code>vulkan.ranchu.so</code> 並重啟容器，再等 ADB 連線。</p>
+              <p>crosvm 起來後，如果 CPU 是 P/E-core 混合架構，會把 crosvm 的 affinity 限制在 P-core。接著等客體 SSH 可以登入；需要時用 SCP 把內嵌的 <code>vulkan.ranchu.so</code> 推進去並重啟容器，再等 ADB 連上。</p>
             </div>
           </li>
           <li>
             <div>
               <h3>檢查 Android 與 GPU 狀態</h3>
-              <p>以 ADB 查詢 <code>sys.boot_completed</code>，再透過 <code>cmd gpu vkjson</code> 找名稱含 <code>GFXStream</code> 的裝置，確認 gfxstream renderer 已載入。若檢查失敗，啟動器會收集此階段的日誌並打包診斷資訊。</p>
+              <p>用 ADB 看 <code>sys.boot_completed</code>，再用 <code>cmd gpu vkjson</code> 找名字裡有 <code>GFXStream</code> 的裝置。這裡沒過就代表 renderer 還沒起來，啟動器會收這階段的日誌做成診斷包。</p>
             </div>
           </li>
           <li>
             <div>
               <h3>嵌入 scrcpy 預覽</h3>
-              <p>啟動 scrcpy 時先傳入 <code>--hwdec=d3d11va</code>，初始化失敗才退回 auto。找到 scrcpy 的 SDL 視窗後以 <code>SetParent</code> 嵌入主視窗；scrcpy 程序置於 Job Object，結束桌面程式時一併結束，但不影響獨立的 ADB server。關閉主視窗只會縮到系統匣，VM 與 Android 繼續執行。</p>
+              <p>開 scrcpy 時先試 <code>--hwdec=d3d11va</code>，初始化失敗才退回 auto。找到 scrcpy 的 SDL 視窗後用 <code>SetParent</code> 放進主視窗，並用 Job Object 管理；結束桌面程式時 scrcpy 會跟著關，但自己啟動的 ADB server 可以留著。關閉主視窗只是縮到系統匣，VM 和 Android 會繼續跑。</p>
             </div>
           </li>
         </ol>
@@ -554,7 +568,7 @@ footer { margin-top: 52px; padding: 24px 0 40px; border-top: 1px solid var(--rul
           </div>
         </div>
       </div>
-      <p class="aside"><strong>環境與路徑：</strong>啟動器會為 crosvm 設定 <code>ANDROID_GFXSTREAM_EGL=1</code> 與 <code>ANGLE_DEFAULT_PLATFORM=vulkan</code>，並把 profile 的 <code>gfxstream_directory</code>、ANGLE 目錄排在 <code>PATH</code> 前面。封裝模式優先使用解壓後的內嵌 payload；<code>root_partition_id</code>、連接埠與其他路徑由 profile 或設定檔提供。</p>
+      <p class="aside"><strong>環境與路徑：</strong>桌面程式會替 crosvm 設 <code>ANDROID_GFXSTREAM_EGL=1</code> 和 <code>ANGLE_DEFAULT_PLATFORM=vulkan</code>，並把 profile 的 <code>gfxstream_directory</code>、ANGLE 目錄放到 <code>PATH</code> 前面。封裝模式優先使用解壓後的內嵌 payload，<code>root_partition_id</code>、連接埠和其他路徑都從 profile／設定讀。</p>
     </div>
   </section>
 
@@ -564,7 +578,7 @@ footer { margin-top: 52px; padding: 24px 0 40px; border-top: 1px solid var(--rul
         <span class="sec-num" aria-hidden="true">04</span>
         <div>
           <h2>圖形堆疊與 gfxstream</h2>
-          <p>Android App 透過 Vulkan HAL 或 EGL／GLES 繪圖。gfxstream 把 Vulkan 指令與資源封裝進 VirtIO GPU ring，由 Windows host renderer 解碼後交給 Vulkan 驅動；SurfaceFlinger 合成完成的畫面再交給 scrcpy。</p>
+          <p>App 要畫圖時，Vulkan 或 GLES 指令會先經過客體的 gfxstream HAL，包進 VirtIO GPU ring，再由 Windows 的 <code>gfxstream_backend.dll</code> 解碼、呼叫 Windows Vulkan 驅動。最後 SurfaceFlinger 把畫面合成好，交給 scrcpy 顯示。</p>
         </div>
       </header>
       <div class="table-wrap" tabindex="0" role="region" aria-label="圖形堆疊表">
@@ -611,8 +625,8 @@ vkCmdTraceRaysKHR returned
         </div>
         <div class="prose">
           <h3 style="margin-bottom:8px">實際執行結果</h3>
-          <p>在 GeForce RTX 5060 上，以 WHPX／crosvm 執行 payload 內的 <code>gfxstream-rt-probe</code>，可完成 Vulkan 光線追蹤 pipeline、ray query dispatch、shader group handle 取得與 <code>vkCmdTraceRaysKHR</code>，輸出左側的結果。</p>
-          <p><code>ANDROID_GFXSTREAM_RING_POLL</code> 預設不啟用，只有設為 <code>1</code> 時 ring thread 才會主動輪詢；<code>module_blacklist=virtio_input</code> 用來避開未使用的 VirtIO input 在 Windows 上形成 busy loop。</p>
+          <p>這支探針放在 payload 裡，實際透過 WHPX／crosvm 在 GeForce RTX 5060 上跑過。它能建立 Vulkan 光線追蹤 pipeline、dispatch ray query、取得 shader group handle，再執行 <code>vkCmdTraceRaysKHR</code>，輸出就是左邊這些值。</p>
+          <p><code>ANDROID_GFXSTREAM_RING_POLL</code> 預設沒開，只有設成 <code>1</code> 的時候 ring thread 才會主動輪詢。<code>module_blacklist=virtio_input</code> 則是避開沒用到的 VirtIO input 在 Windows 上空轉。</p>
         </div>
       </div>
     </div>
@@ -624,7 +638,7 @@ vkCmdTraceRaysKHR returned
         <span class="sec-num" aria-hidden="true">05</span>
         <div>
           <h2>效能量測</h2>
-          <p>以下數字來自 2026-12-18 的最終 packaged release。同輪重跑中，開機至 ready 為 22.933 s，Settings App 啟動中位數 224 ms，開啟預覽至出現畫面 0.76 s。</p>
+          <p>這裡的數字都是 2026-12-18 用最終 packaged release 在同一台機器跑的。同一輪重跑中，開機到 ready 花了 22.933 秒，Settings App 啟動中位數 224 ms，開啟預覽到出現畫面 0.76 秒。</p>
         </div>
       </header>
       <dl class="testbed">
@@ -646,7 +660,7 @@ vkCmdTraceRaysKHR returned
           </tbody>
         </table>
       </div>
-      <p class="table-note">每輪為 12 次 Android 設定頁滑動，約 3 秒。CPU 百分比是程序 CPU 時間除以 wall time 的單核佔比；數值會隨主機負載與 Windows 排程變動。</p>
+      <p class="table-note">每輪是 12 次 Android 設定頁滑動，大約 3 秒。CPU 百分比是程式用掉的 CPU 時間除以 wall time，換算成單核的比例；數字會隨主機負載和 Windows 排程變動。</p>
 
       <h3 class="subhead">VirtIO block：write-back 與 4 KiB 對齊</h3>
       <div class="table-wrap" tabindex="0" role="region" aria-label="VirtIO block 量測表">
@@ -660,8 +674,8 @@ vkCmdTraceRaysKHR returned
           </tbody>
         </table>
       </div>
-      <p class="table-note">客體以 <code>io_bench</code> 讀寫 512 MiB 測試檔；順序 I/O 區塊為 128 KiB，隨機 I/O 為 4 threads。crosvm 端採 write-back（<code>direct=false</code>）；<code>O_DIRECT</code> 與 <code>O_DSYNC</code> 是客體測試程式的旗標。</p>
-      <p class="aside warn"><strong>4K logical block 不能直接用在這顆磁碟。</strong>既有磁碟是 512-byte GPT，partition table header 位於 offset 512（LBA 1），分割區起始 LBA 皆已 4 KiB 對齊。若 crosvm 宣告 4K logical block，Linux 會從 offset 4096 讀取 LBA 1，找不到分割表，開機停在 initramfs 的 <code>local-block</code>。因此保留 512-byte logical sector，只在 host 與檔案系統層確保對齊。</p>
+      <p class="table-note">客體用 <code>io_bench</code> 讀寫 512 MiB 測試檔：順序 I/O 每次 128 KiB，隨機 I/O 開 4 個 thread。crosvm 端是 write-back（<code>direct=false</code>），<code>O_DIRECT</code> 和 <code>O_DSYNC</code> 是客體測試程式自己下的旗標。</p>
+      <p class="aside warn"><strong>4K logical block 在這顆磁碟上會開不了機。</strong>磁碟是 512-byte GPT，partition table header 在 offset 512（LBA 1），分割區起始 LBA 也都對齊 4 KiB。如果 crosvm 宣告 4K logical block，Linux 會去 offset 4096 讀 LBA 1，找不到分割表，開機就停在 initramfs 的 <code>local-block</code>。所以這裡保留 512-byte logical sector，只在 host 和檔案系統層處理對齊。</p>
 
       <h3 class="subhead">評估後未採用的方案</h3>
       <div class="table-wrap" tabindex="0" role="region" aria-label="未採用方案表">
@@ -686,46 +700,46 @@ vkCmdTraceRaysKHR returned
         <span class="sec-num" aria-hidden="true">06</span>
         <div>
           <h2>實作細節</h2>
-          <p>除了畫面本身，桌面程式也處理 CPU 排程、預覽暫停、發佈簽章、離線修復與磁碟快照。以下幾項是行為上比較容易踩坑的部分。</p>
+          <p>畫面以外，桌面程式還要顧很多周邊的事：CPU 排程、切到背景時暫停預覽、發佈簽章、離線修復和磁碟快照。下面挑幾個比較容易出問題的地方記下來。</p>
         </div>
       </header>
       <div class="eng-grid">
         <article class="eng-note">
           <h3>混合式 CPU 的 P-core affinity</h3>
-          <p>啟動器呼叫 <code>GetLogicalProcessorInformationEx(RelationProcessorCore)</code> 取得每個核心的 logical processor 集合。只有在同時有 SMT 與非 SMT 核心，且 SMT performance-core 的執行緒數至少是 vCPU 數加 2 時，才會用 <code>SetProcessAffinityMask</code> 限制 crosvm。</p>
+          <p>桌面程式會呼叫 <code>GetLogicalProcessorInformationEx(RelationProcessorCore)</code> 取得每個核心有哪些 logical processor。只有同時存在 SMT 和非 SMT 核心，而且 SMT performance-core 的執行緒至少比 vCPU 多 2 個時，才會用 <code>SetProcessAffinityMask</code> 把 crosvm 限制在這些執行緒上。</p>
           <pre><code>if cores.has_smt &amp;&amp; cores.has_non_smt
    &amp;&amp; smt_threads.len() &gt;= vcpus + 2:
     SetProcessAffinityMask(
         crosvm,
         mask(smt_threads))
 <span class="tok-c"># 非混合式 CPU 或執行緒不足時不套用</span></code></pre>
-          <p>測試機是 8 P-core + 8 E-core，crosvm 被限制在 16 個 P-core 執行緒（mask <code>0xffff</code>），留下至少 2 個執行緒給 renderer 與裝置工作。設定 <code>REDROID_DISABLE_CPU_AFFINITY=1</code> 可停用；在較早的 AnTuTu 12 MEM 量測中，這項限制讓分數由 389,444 提高到 456,440（+17.2%）。</p>
+          <p>測試機是 8 P-core + 8 E-core，crosvm 被限制在 16 個 P-core 執行緒（mask <code>0xffff</code>），留下至少 2 個給 renderer 和裝置工作。設定 <code>REDROID_DISABLE_CPU_AFFINITY=1</code> 可以停用。較早的 AnTuTu 12 MEM 量測裡，加上這項限制後分數從 389,444 拉到 456,440（+17.2%）。</p>
         </article>
         <article class="eng-note">
           <h3>背景時暫停 scrcpy</h3>
-          <p>主視窗以 250 ms 的 UI timer 與 <code>WM_SIZE</code> 檢查是否最小化，並用 <code>DwmGetWindowAttribute(DWMWA_CLOAKED)</code> 判斷是否被虛擬桌面隱藏。進入背景時，程式以 Toolhelp 列出 scrcpy 的執行緒，對非 UI 執行緒呼叫 <code>SuspendThread</code>；還原時先 <code>ResumeThread</code>，再處理 child window 的 resize 與 focus。</p>
-          <p>UI 執行緒不休眠，否則 <code>ShowWindow</code>、<code>SetWindowPos</code> 可能等待被暫停的 thread 而卡住。量測中 scrcpy CPU 由 5–12.5% 降到 0%，還原後回到 5–9%。暫停期間預覽與音訊停止更新，VM 與 Android 內的 App 仍繼續執行。</p>
+          <p>主視窗每 250 ms（以及收到 <code>WM_SIZE</code> 時）會檢查一次：是不是最小化了、<code>DwmGetWindowAttribute(DWMWA_CLOAKED)</code> 說被 cloak，或因為縮到系統匣而看不見。是的話就用 Toolhelp 列出 scrcpy 的執行緒，把 UI 執行緒以外的通通 <code>SuspendThread</code>；回到前景時先 <code>ResumeThread</code>，再處理 child window 的位置和焦點。</p>
+          <p>UI 執行緒不能停，不然 <code>ShowWindow</code>、<code>SetWindowPos</code> 可能卡在等被暫停的 thread。實測 scrcpy CPU 會從 5–12.5% 掉到 0%，還原後回到 5–9%。暫停期間畫面和音訊都會停住，但 VM 跟 Android 裡的 App 還在跑。</p>
         </article>
         <article class="eng-note">
           <h3>scrcpy 解碼與輸入</h3>
-          <p>Windows 上先嘗試 <code>--hwdec=d3d11va</code>；若回報硬體解碼或 decoder 相關錯誤，再改用一般 auto 重新啟動。scrcpy 日誌會顯示 <code>Renderer: direct3d11</code> 與 <code>Video decoding: d3d11va</code>。嵌入的 child window 傳入 <code>--raw-key-events</code>，讓數字與標點以 key event 送出。</p>
-          <p>scrcpy 程序放在 Windows Job Object，設定 <code>KILL_ON_JOB_CLOSE</code> 與 <code>SILENT_BREAKAWAY_OK</code>。關閉主視窗時程式縮到 Windows 系統匣，VM 與 Android 繼續執行，預覽暫停，從系統匣圖示可還原視窗；選擇「結束桌面程式（VM 保留）」時才會結束程式與預覽，ADB server 可以留下來供其他工具使用。</p>
+          <p>Windows 上會先試 <code>--hwdec=d3d11va</code>；如果出現硬體解碼或 decoder 的錯誤，再改回 auto 重開。從 log 可以確認實際用了 <code>Renderer: direct3d11</code> 和 <code>Video decoding: d3d11va</code>。嵌進來的 child window 有加 <code>--raw-key-events</code>，數字和標點才會用 key event 送出。</p>
+          <p>scrcpy 會放進獨立的 Windows Job Object（<code>KILL_ON_JOB_CLOSE</code>、<code>SILENT_BREAKAWAY_OK</code>）。關閉主視窗只是縮到系統匣，VM、Android 和 scrcpy 都還在，預覽暫停；要真正結束桌面程式時才關掉 scrcpy，ADB server 則可以留著給其他工具用。</p>
         </article>
         <article class="eng-note">
           <h3>剪貼簿橋接</h3>
-          <p>桌面以 <code>include_bytes!</code> 嵌入 6,284 bytes 的 <code>redroid-clipboard.dex</code>，第一次使用時經 ADB 放到客體的 <code>/data/local/tmp/</code>，再以 <code>app_process</code> 在 shell UID 下存取 Android 的 <code>ClipboardManager</code>。支援 Unicode、多行、空白與 256 KiB UTF-8 大小上限。</p>
-          <p>Windows 端使用 Win32 <code>CF_UNICODETEXT</code>；這條路徑和 scrcpy 內建的剪貼簿快捷鍵分開處理，關閉預覽時仍可使用。</p>
+          <p>桌面程式內嵌了一份 6,284 bytes 的 <code>redroid-clipboard.dex</code>，第一次要用的時候才經 ADB 放到客體的 <code>/data/local/tmp/</code>，再用 <code>app_process</code> 以 shell UID 呼叫 Android 的 <code>ClipboardManager</code>。Unicode、多行、空白都能傳，大小上限是 256 KiB UTF-8。</p>
+          <p>Windows 這頭用 Win32 <code>CF_UNICODETEXT</code>；這條路和 scrcpy 自己的剪貼簿快捷鍵是分開的，沒有開預覽也能用。</p>
         </article>
         <article class="eng-note">
           <h3>內嵌 payload 與 sidecar</h3>
-          <p><code>build.rs</code> 把 <code>payload/**</code> 壓成 Deflate zip，以 <code>include_bytes!</code> 嵌進 exe。執行時解壓到 <code>%LOCALAPPDATA%\reDroid Desktop\payload\&lt;version&gt;-&lt;fnv64&gt;</code>；成功後清掉舊版本。</p>
-          <p>大型 VM 映像不進 exe，改由 manifest 描述的 sidecar 提供 crosvm、核心、initrd、ANGLE 與磁碟 chunk。manifest 可用 Ed25519 公鑰驗簽，並包含 <code>mirror_bases</code> 鏡像與 <code>notes</code> 版本說明。chunk 下載會依情況最多開 8 條連線，以 <code>.chunks.json</code> 記錄進度續傳；chunked zip 與 zstd 可邊下載邊解壓。</p>
-          <p>更新檔案時會用硬連結把上一版備份到 <code>.previous</code>，失敗可回復。未變更的檔案以存在、大小與 mtime 判斷後略過 SHA-256；損壞的檔案才重新下載。</p>
+          <p><code>build.rs</code> 會把 <code>payload/**</code> 壓成 Deflate zip，再用 <code>include_bytes!</code> 放進 exe。執行時解壓到 <code>%LOCALAPPDATA%\reDroid Desktop\payload\&lt;version&gt;-&lt;fnv64&gt;</code>，成功後清掉舊版本。</p>
+          <p>大型 VM 映像不進 exe，改由 manifest 描述的 sidecar 提供 crosvm、核心、initrd、ANGLE 和磁碟 chunk。manifest 可以用 Ed25519 公鑰驗簽，裡面也會列 <code>mirror_bases</code> 鏡像和 <code>notes</code> 版本說明。下載 chunk 時最多開 8 條連線，用 <code>.chunks.json</code> 記錄進度續傳；chunked zip 和 zstd 可以邊下載邊解壓。</p>
+          <p>更新檔案時會把上一版 hard link 到 <code>.previous</code>，失敗可以回復。沒變更的檔案用存在、大小和 mtime 判斷，直接跳過 SHA-256；只有壞掉的檔案才重新下載。</p>
         </article>
         <article class="eng-note">
           <h3>快照、Provisioning 與診斷</h3>
-          <p>精簡基礎磁碟的虛擬大小為 8 GiB，實際使用約 4.1 GiB。首次開機時客體的 service 會自動擴大分割區與 ext4，之後再配置指定容量的 <code>/data</code>。VM 磁碟快照使用 <code>FSCTL_QUERY_ALLOCATED_RANGES</code> 與 <code>FSCTL_SET_SPARSE</code>，只複製已配置的範圍；還原時先寫入暫存檔，再原子替換。</p>
-          <p>開機失敗時會收集 crosvm、SSH、ADB、gfxstream、Docker 與 SurfaceFlinger 各階段的日誌，打包成本機 ZIP。診斷包不會自動上傳。</p>
+          <p>精簡基礎磁碟的虛擬大小是 8 GiB，實際用掉約 4.1 GiB。第一次開機時客體的 service 會自己把分割區和 ext4 長到指定容量，再設定 <code>/data</code>。做 VM 磁碟快照時用 <code>FSCTL_QUERY_ALLOCATED_RANGES</code> 和 <code>FSCTL_SET_SPARSE</code>，只複製真的配置過的範圍；還原會先寫一份暫存檔，再原子替換。</p>
+          <p>開機失敗時，程式會收 crosvm、SSH、ADB、gfxstream、Docker 和 SurfaceFlinger 各階段的 log，打包成本機 ZIP。診斷包不會自動上傳。</p>
         </article>
       </div>
     </div>
@@ -737,42 +751,42 @@ vkCmdTraceRaysKHR returned
         <span class="sec-num" aria-hidden="true">07</span>
         <div>
           <h2>建置與執行</h2>
-          <p>執行期只需要 Windows 11 x64、WHPX 與一份 prepared WHPX profile。C/C++ 成品可在 WSL2 建置後嵌入，但目標電腦不需要 WSL2、Visual Studio 或 Android NDK。</p>
+          <p>執行只需要 Windows 11 x64、WHPX 和一份準備好的 WHPX profile。C/C++ 圖形成品是在 WSL2 編譯後包進去的，但拿到執行檔的電腦不用裝 WSL2、Visual Studio 或 Android NDK。不想自己編譯的話，<a href="https://github.com/abbychau/redroid-desktop/releases/tag/v0.1.0">GitHub Releases</a> 有 v0.1.0 的 ZIP（4.17 MiB）；ZIP 裡只有桌面程式，VM 映像、profile 和 adb／scrcpy 要另外準備。</p>
         </div>
       </header>
       <div class="two-col">
         <div>
           <h3 class="subhead" style="margin-top:0">前置需求</h3>
           <ul class="plain-list">
-            <li>Windows 11 x64，已啟用虛擬化與 Windows Hypervisor Platform（WHPX）。</li>
-            <li>一份 prepared WHPX profile 與 VM 磁碟；可由 GUI 的「WHPX 執行環境下載」取得簽章 sidecar，或從既有 WHPX 目錄匯入。</li>
-            <li><code>adb.exe</code> 與 <code>scrcpy.exe</code> 放在專案或執行檔旁的 <code>tools/scrcpy-win64-*</code>，或在設定中指定路徑。目前 repo 的 <code>tools/</code> 下有 <code>scrcpy-win64-v5.0.1</code>。</li>
-            <li>建置 host／guest 成品需要 Rust MSVC toolchain、Visual Studio C++ Build Tools、Windows SDK、CMake 與 x86_64 WSL2；只執行既有 release 不需要這些工具。</li>
+            <li>Windows 11 x64，主機板或 UEFI 的虛擬化已開，Windows Hypervisor Platform 也已經啟用。</li>
+            <li>一份準備好的 WHPX profile 和 VM 磁碟。可以從 GUI 的「WHPX 執行環境下載」下載簽章 sidecar，或把既有 WHPX 資料夾匯入。</li>
+            <li><code>adb.exe</code> 和 <code>scrcpy.exe</code>，放在專案或執行檔旁的 <code>tools/scrcpy-win64-*</code>，或在設定裡指定路徑。</li>
+            <li>只有要自己重建才需要 Rust MSVC、Visual Studio C++ Build Tools、Windows SDK、CMake 和 x86_64 WSL2；一般使用不用。</li>
           </ul>
           <h3 class="subhead">步驟</h3>
           <ol class="steps">
             <li>
               <div>
                 <h3>準備工具目錄</h3>
-                <p>把 scrcpy 的 Windows 發行包解壓到 <code>tools/scrcpy-win64-v5.0.1/</code>，目錄中要有 <code>adb.exe</code> 與 <code>scrcpy.exe</code>。</p>
+                <p>把 scrcpy 的 Windows 發行包解壓到 <code>tools/scrcpy-win64-v5.0.1/</code>，確認裡面有 <code>adb.exe</code> 和 <code>scrcpy.exe</code>。</p>
               </div>
             </li>
             <li>
               <div>
                 <h3>以開發模式啟動</h3>
-                <p>在專案根目錄執行 <code>cargo run --locked --release</code>。第一次啟動會解壓內嵌 payload，設定視窗可下載 sidecar 或匯入既有 WHPX 目錄。</p>
+                <p>在專案根目錄跑 <code>cargo run --locked --release</code>。第一次啟動會解壓內嵌 payload，設定視窗可以下載 sidecar 或匯入既有 WHPX 目錄。</p>
               </div>
             </li>
             <li>
               <div>
                 <h3>建置 release</h3>
-                <p>在 WSL2 執行 <code>bash scripts/build-release.sh</code>，輸出 <code>dist/redroid-desktop.exe</code> 與 ZIP。腳本會準備 pinned crosvm／gfxstream、套用補丁，並重建 host DLL 與 guest 驅動。</p>
+                <p>在 WSL2 跑 <code>bash scripts/build-release.sh</code>，<code>dist/</code> 會產生 <code>redroid-desktop.exe</code> 和 ZIP。腳本會抓 pinned 的 crosvm／gfxstream、套用補丁，重編 host DLL 和 guest 驅動。</p>
               </div>
             </li>
             <li>
               <div>
                 <h3>驗證</h3>
-                <p>執行 <code>cargo fmt --check</code>、<code>cargo test --locked</code>（38 項）與 <code>bash -n scripts/*.sh</code>；再以 packaged 模式執行 <code>gfxstream-rt-probe</code> 與剪貼簿往返。</p>
+                <p>跑 <code>cargo fmt --check</code>、<code>cargo test --locked</code>（38 項）和 <code>bash -n scripts/*.sh</code>；再用 packaged 模式跑一次 <code>gfxstream-rt-probe</code> 和剪貼簿往返。</p>
               </div>
             </li>
           </ol>

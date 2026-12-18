@@ -1,0 +1,138 @@
+Provide a working window and viewport for the public Windows graphics backend.
+
+The placeholder window starts hidden at 1x1, and the stub advertises a 0x0
+projection. Initialize a real child surface, size the parent when the message
+dispatcher has attached, and update viewport and input transforms on resize.
+
+diff --git a/gpu_display/src/gpu_display_win/virtual_display_manager.rs b/gpu_display/src/gpu_display_win/virtual_display_manager.rs
+index a5c33b0..d568d57 100644
+--- a/gpu_display/src/gpu_display_win/virtual_display_manager.rs
++++ b/gpu_display/src/gpu_display_win/virtual_display_manager.rs
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++use euclid::point2;
+ use euclid::Box2D;
+ use euclid::Size2D;
+ use euclid::Transform2D;
+@@ -16,24 +17,46 @@ type HostToGuestTransform = Transform2D<f64, HostWindowSpace, VirtualDisplaySpac
+ /// This struct is managing the host window to guest display coordinates transform.
+ pub struct NoopVirtualDisplayManager {
+     host_to_guest_transform: HostToGuestTransform,
++    virtual_display_size: VirtualDisplaySize,
++    projection: HostWindowSize,
+ }
+ 
+ impl NoopVirtualDisplayManager {
+     pub fn new(
+-        _host_viewport_size: &HostWindowSize,
+-        _virtual_display_size: &VirtualDisplaySize,
++        host_viewport_size: &HostWindowSize,
++        virtual_display_size: &VirtualDisplaySize,
+     ) -> Self {
+-        Self {
+-            host_to_guest_transform: Default::default(),
++        let mut display = Self {
++            host_to_guest_transform: Transform2D::identity(),
++            virtual_display_size: *virtual_display_size,
++            projection: virtual_display_size.cast_unit(),
++        };
++        // The window begins as a 1x1 placeholder. Bind a useful surface before it is resized.
++        if host_viewport_size.width > 1 && host_viewport_size.height > 1 {
++            display.update_host_guest_transforms(host_viewport_size);
+         }
++        display
+     }
+ 
+     /// Returns the rectangle to show the virtual display in the host window coordinate.
+     pub fn get_virtual_display_projection_box(&self) -> Box2D<i32, HostWindowSpace> {
+-        Default::default()
++        Box2D::new(
++            point2(0, 0),
++            point2(self.projection.width, self.projection.height),
++        )
+     }
+ 
+-    pub fn update_host_guest_transforms(&mut self, _host_viewport_size: &HostWindowSize) {}
++    pub fn update_host_guest_transforms(&mut self, host_viewport_size: &HostWindowSize) {
++        if host_viewport_size.width == 0 || host_viewport_size.height == 0 {
++            return;
++        }
++
++        self.projection = *host_viewport_size;
++        self.host_to_guest_transform = Transform2D::scale(
++            f64::from(self.virtual_display_size.width) / f64::from(self.projection.width),
++            f64::from(self.virtual_display_size.height) / f64::from(self.projection.height),
++        );
++    }
+ 
+     pub fn get_host_to_guest_transform(&self) -> &HostToGuestTransform {
+         &self.host_to_guest_transform
+diff --git a/gpu_display/src/gpu_display_win/window_manager.rs b/gpu_display/src/gpu_display_win/window_manager.rs
+index f9ca33d..3811edf 100644
+--- a/gpu_display/src/gpu_display_win/window_manager.rs
++++ b/gpu_display/src/gpu_display_win/window_manager.rs
+@@ -6,13 +6,26 @@ use std::rc::Rc;
+ 
+ use anyhow::Result;
+ use base::Tube;
++use euclid::rect;
++use euclid::size2;
++use winapi::um::winuser::GWL_STYLE;
++use winapi::um::winuser::SWP_FRAMECHANGED;
++use winapi::um::winuser::SWP_NOACTIVATE;
++use winapi::um::winuser::SWP_NOMOVE;
++use winapi::um::winuser::SWP_NOZORDER;
++use winapi::um::winuser::SWP_SHOWWINDOW;
++use winapi::um::winuser::WS_CLIPCHILDREN;
++use winapi::um::winuser::WS_OVERLAPPEDWINDOW;
+ 
+ use super::math_util::Size;
+ use super::surface::DisplayProperties;
+ use super::window::GuiWindow;
+ use super::window_message_processor::WindowPosMessage;
+ 
+-pub(crate) struct NoopWindowManager {}
++pub(crate) struct NoopWindowManager {
++    window_size: Size,
++    start_hidden: bool,
++}
+ 
+ impl NoopWindowManager {
+     /// If initialized in fullscreen mode, we would use 16:9 aspect ratio when switching to windowed
+@@ -20,17 +33,30 @@ impl NoopWindowManager {
+     /// be routed to `WindowManager`.
+     pub fn new(
+         _window: &GuiWindow,
+-        _display_properties: &DisplayProperties,
++        display_properties: &DisplayProperties,
+         _initial_host_viewport_size: Size,
+         _gpu_main_display_tube: Option<Rc<Tube>>,
+     ) -> Result<Self> {
+-        Ok(Self {})
++        Ok(Self {
++            window_size: size2(
++                display_properties.window_width as i32,
++                display_properties.window_height as i32,
++            ),
++            start_hidden: display_properties.start_hidden,
++        })
+     }
+ 
+     /// This should be called only after window messages can be routed to `WindowManager`, since we
+     /// rely on them to properly set the host viewport size after resizing the window.
+-    pub fn set_initial_window_pos(&mut self, _window: &GuiWindow) -> Result<()> {
+-        Ok(())
++    pub fn set_initial_window_pos(&mut self, window: &GuiWindow) -> Result<()> {
++        let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
++        window.set_attribute(GWL_STYLE, style as isize)?;
++        let padded_size = self.window_size + window.get_window_padding_size(style)?;
++        let mut flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED;
++        if !self.start_hidden {
++            flags |= SWP_SHOWWINDOW;
++        }
++        window.set_pos(&rect(0, 0, padded_size.width, padded_size.height), flags)
+     }
+ 
+     pub fn handle_display_change(&mut self, _window: &GuiWindow) {}

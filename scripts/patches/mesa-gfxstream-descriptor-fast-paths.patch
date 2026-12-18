@@ -1,0 +1,1379 @@
+diff --git a/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp b/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp
+--- a/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp
++++ b/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp
+@@ -720,6 +720,25 @@
+     }
+ }
+ 
++static bool descriptorWritesNeedBufferInfoTransform(const VkWriteDescriptorSet* writes,
++                                                    uint32_t count) {
++    if (!writes || count == 0) {
++        return false;
++    }
++    for (uint32_t i = 0; i < count; ++i) {
++        const auto& write = writes[i];
++        const bool bufferDescriptor = vk_descriptor_type_has_descriptor_buffer(write.descriptorType);
++        if (write.pBufferInfo) {
++            if (!bufferDescriptor) {
++                return true;
++            }
++        } else if (bufferDescriptor && write.descriptorCount > 0) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ static std::vector<VkWriteDescriptorSet> transformDescriptorSetList(
+     const VkWriteDescriptorSet* pDescriptorSets, uint32_t descriptorSetCount,
+     std::vector<std::vector<VkDescriptorBufferInfo>>& bufferInfos) {
+@@ -759,10 +778,16 @@
+     MESA_TRACE_SCOPE("vkUpdateDescriptorSets");
+     {
+         auto vkEnc = gfxstream::vk::ResourceTracker::getThreadLocalEncoder();
++        auto resources = gfxstream::vk::ResourceTracker::get();
++        if (!descriptorWritesNeedBufferInfoTransform(pDescriptorWrites, descriptorWriteCount)) {
++            resources->on_vkUpdateDescriptorSets(vkEnc, device, descriptorWriteCount,
++                                                 pDescriptorWrites, descriptorCopyCount,
++                                                 pDescriptorCopies);
++            return;
++        }
+         std::vector<std::vector<VkDescriptorBufferInfo>> descriptorBufferInfoStorage;
+         std::vector<VkWriteDescriptorSet> internal_pDescriptorWrites = transformDescriptorSetList(
+             pDescriptorWrites, descriptorWriteCount, descriptorBufferInfoStorage);
+-        auto resources = gfxstream::vk::ResourceTracker::get();
+         resources->on_vkUpdateDescriptorSets(vkEnc, device, descriptorWriteCount,
+                                              internal_pDescriptorWrites.data(), descriptorCopyCount,
+                                              pDescriptorCopies);
+diff --git a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+@@ -184,7 +184,7 @@
+ static StagingInfo sStaging;
+ 
+ struct CommandBufferPendingDescriptorSets {
+-    std::unordered_set<VkDescriptorSet> sets;
++    std::vector<VkDescriptorSet> sets;
+ };
+ 
+ #define HANDLE_REGISTER_IMPL_IMPL(type)                    \
+@@ -824,44 +824,65 @@
+     return VK_SUCCESS;
+ }
+ 
++static void addPendingDescriptorSetUnique(std::vector<VkDescriptorSet>& allDs, VkDescriptorSet set) {
++    for (VkDescriptorSet existing : allDs) {
++        if (existing == set) {
++            return;
++        }
++    }
++    allDs.push_back(set);
++}
++
+ static void collectAllPendingDescriptorSetsBottomUp(const std::vector<VkCommandBuffer>& workingSet,
+-                                                    std::unordered_set<VkDescriptorSet>& allDs) {
++                                                    std::vector<VkDescriptorSet>& allDs) {
+     if (workingSet.empty()) return;
+ 
+-    std::vector<VkCommandBuffer> nextLevel;
+-    for (auto commandBuffer : workingSet) {
++    static thread_local std::vector<VkCommandBuffer> traversal;
++    static thread_local std::vector<VkCommandBuffer> pending;
++    traversal.clear();
++    pending.clear();
++    pending.insert(pending.end(), workingSet.begin(), workingSet.end());
++    while (!pending.empty()) {
++        VkCommandBuffer commandBuffer = pending.back();
++        pending.pop_back();
++        traversal.push_back(commandBuffer);
+         struct goldfish_VkCommandBuffer* cb =
+             gfxstream_vk_command_buffer_from_handle(commandBuffer);
+-        forAllObjects(cb->subObjects, [&nextLevel](void* secondary) {
+-            nextLevel.push_back((VkCommandBuffer)secondary);
++        if (!cb) {
++            continue;
++        }
++        forAllObjects(cb->subObjects, [](void* secondary) {
++            pending.push_back((VkCommandBuffer)secondary);
+         });
+     }
+ 
+-    collectAllPendingDescriptorSetsBottomUp(nextLevel, allDs);
+-
+-    for (auto cmdbuf : workingSet) {
+-        struct goldfish_VkCommandBuffer* cb = gfxstream_vk_command_buffer_from_handle(cmdbuf);
+-
+-        if (!cb->userPtr) {
++    // Process in reverse discovery order: descendants before the primaries that reference them.
++    for (auto it = traversal.rbegin(); it != traversal.rend(); ++it) {
++        struct goldfish_VkCommandBuffer* cb = gfxstream_vk_command_buffer_from_handle(*it);
++        if (!cb || !cb->userPtr) {
+             continue;  // No descriptors to update.
+         }
+ 
+         CommandBufferPendingDescriptorSets* pendingDescriptorSets =
+             (CommandBufferPendingDescriptorSets*)(cb->userPtr);
+ 
+-        if (pendingDescriptorSets->sets.empty()) {
+-            continue;  // No descriptors to update.
++        for (VkDescriptorSet set : pendingDescriptorSets->sets) {
++            if (!set) {
++                continue;
++            }
++            struct goldfish_VkDescriptorSet* ds = gfxstream_vk_descriptor_set_from_handle(set);
++            if (!ds || !ds->reified) {
++                continue;
++            }
++            if (!ds->reified->hasPendingWrites && !ds->reified->allocationPending) {
++                continue;
++            }
++            addPendingDescriptorSetUnique(allDs, set);
+         }
+-
+-        allDs.insert(pendingDescriptorSets->sets.begin(), pendingDescriptorSets->sets.end());
+     }
+ }
+ 
+-static void commitDescriptorSetUpdates(void* context, VkQueue queue,
+-                                       const std::unordered_set<VkDescriptorSet>& sets) {
+-    VkEncoder* enc = (VkEncoder*)context;
+-
+-    std::unordered_map<VkDescriptorPool, uint32_t> poolSet;
++struct DescriptorCommitScratch {
+     std::vector<VkDescriptorPool> pools;
+     std::vector<VkDescriptorSetLayout> setLayouts;
+     std::vector<uint64_t> poolIds;
+@@ -871,29 +892,63 @@
+     std::vector<VkWriteDescriptorSet> writesForHost;
+     std::deque<VkAccelerationStructureKHR> accelerationStructureHandles;
+     std::deque<VkWriteDescriptorSetAccelerationStructureKHR> accelerationStructureWriteInfos;
++};
++
++static void commitDescriptorSetUpdates(void* context, VkQueue queue,
++                                       const std::vector<VkDescriptorSet>& sets) {
++    VkEncoder* enc = (VkEncoder*)context;
++
++    static thread_local DescriptorCommitScratch scratch;
++    auto& pools = scratch.pools;
++    auto& setLayouts = scratch.setLayouts;
++    auto& poolIds = scratch.poolIds;
++    auto& descriptorSetWhichPool = scratch.descriptorSetWhichPool;
++    auto& pendingAllocations = scratch.pendingAllocations;
++    auto& writeStartingIndices = scratch.writeStartingIndices;
++    auto& writesForHost = scratch.writesForHost;
++    auto& accelerationStructureHandles = scratch.accelerationStructureHandles;
++    auto& accelerationStructureWriteInfos = scratch.accelerationStructureWriteInfos;
++    pools.clear();
++    setLayouts.clear();
++    poolIds.clear();
++    descriptorSetWhichPool.clear();
++    pendingAllocations.clear();
++    writeStartingIndices.clear();
++    writesForHost.clear();
++    accelerationStructureHandles.clear();
++    accelerationStructureWriteInfos.clear();
+ 
+-    uint32_t poolIndex = 0;
+     uint32_t currentWriteIndex = 0;
++    uint32_t committedSetCount = 0;
+     for (auto set : sets) {
+         ReifiedDescriptorSet* reified = gfxstream_vk_descriptor_set_from_handle(set)->reified;
++        if (!reified) {
++            continue;
++        }
++        if (!reified->hasPendingWrites && !reified->allocationPending) {
++            continue;
++        }
+         VkDescriptorPool pool = reified->pool;
+         VkDescriptorSetLayout setLayout = reified->setLayout;
+ 
+-        auto it = poolSet.find(pool);
+-        if (it == poolSet.end()) {
+-            poolSet[pool] = poolIndex;
+-            descriptorSetWhichPool.push_back(poolIndex);
++        uint32_t savedPoolIndex = UINT32_MAX;
++        for (uint32_t i = 0; i < pools.size(); ++i) {
++            if (pools[i] == pool) {
++                savedPoolIndex = i;
++                break;
++            }
++        }
++        if (savedPoolIndex == UINT32_MAX) {
++            savedPoolIndex = static_cast<uint32_t>(pools.size());
+             pools.push_back(pool);
+-            ++poolIndex;
+-        } else {
+-            uint32_t savedPoolIndex = it->second;
+-            descriptorSetWhichPool.push_back(savedPoolIndex);
+         }
++        descriptorSetWhichPool.push_back(savedPoolIndex);
+ 
+         poolIds.push_back(reified->poolId);
+         setLayouts.push_back(setLayout);
+         pendingAllocations.push_back(reified->allocationPending ? 1 : 0);
+         writeStartingIndices.push_back(currentWriteIndex);
++        ++committedSetCount;
+ 
+         auto& writes = reified->allWrites;
+ 
+@@ -1041,11 +1096,17 @@
+ 
+     // Skip out if there's nothing to VkWriteDescriptorSet home about.
+     if (writesForHost.empty()) {
++        for (auto set : sets) {
++            ReifiedDescriptorSet* reified = gfxstream_vk_descriptor_set_from_handle(set)->reified;
++            if (reified) {
++                reified->hasPendingWrites = false;
++            }
++        }
+         return;
+     }
+ 
+     enc->vkQueueCommitDescriptorSetUpdatesGOOGLE(
+-        queue, (uint32_t)pools.size(), pools.data(), (uint32_t)sets.size(), setLayouts.data(),
++        queue, (uint32_t)pools.size(), pools.data(), committedSetCount, setLayouts.data(),
+         poolIds.data(), descriptorSetWhichPool.data(), pendingAllocations.data(),
+         writeStartingIndices.data(), (uint32_t)writesForHost.size(), writesForHost.data(),
+         false /* no lock */);
+@@ -1053,7 +1114,10 @@
+     // If we got here, then we definitely serviced the allocations.
+     for (auto set : sets) {
+         ReifiedDescriptorSet* reified = gfxstream_vk_descriptor_set_from_handle(set)->reified;
+-        reified->allocationPending = false;
++        if (reified) {
++            reified->allocationPending = false;
++            reified->hasPendingWrites = false;
++        }
+     }
+ }
+ 
+@@ -1101,8 +1165,19 @@
+     if (!pDescriptorSets) return;
+ 
+     for (uint32_t i = 0; i < descriptorSetCount; ++i) {
+-        if (pDescriptorSets[i]) {
+-            pendingSets->sets.insert(pDescriptorSets[i]);
++        VkDescriptorSet set = pDescriptorSets[i];
++        if (!set) {
++            continue;
++        }
++        bool alreadyPending = false;
++        for (VkDescriptorSet existing : pendingSets->sets) {
++            if (existing == set) {
++                alreadyPending = true;
++                break;
++            }
++        }
++        if (!alreadyPending) {
++            pendingSets->sets.push_back(set);
+         }
+     }
+ }
+@@ -5586,81 +5661,106 @@
+     return res;
+ }
+ 
++struct DescriptorSetUpdateScratch {
++    std::vector<VkDescriptorImageInfo> imageInfos;
++    std::vector<VkWriteDescriptorSet> writes;
++};
++
+ void ResourceTracker::on_vkUpdateDescriptorSets(void* context, VkDevice device,
+                                                 uint32_t descriptorWriteCount,
+                                                 const VkWriteDescriptorSet* pDescriptorWrites,
+                                                 uint32_t descriptorCopyCount,
+                                                 const VkCopyDescriptorSet* pDescriptorCopies) {
+     VkEncoder* enc = (VkEncoder*)context;
++    const bool batched = mFeatureInfo.hasVulkanBatchedDescriptorSetUpdate;
+ 
+-    std::vector<VkDescriptorImageInfo> transformedImageInfos;
+-    std::vector<VkWriteDescriptorSet> transformedWrites(descriptorWriteCount);
+-
+-    memcpy(transformedWrites.data(), pDescriptorWrites,
+-           sizeof(VkWriteDescriptorSet) * descriptorWriteCount);
+-
++    bool hasImageWrites = false;
+     size_t imageInfosNeeded = 0;
+-    for (uint32_t i = 0; i < descriptorWriteCount; ++i) {
+-        if (!isDescriptorTypeImageInfo(transformedWrites[i].descriptorType)) continue;
+-        if (!transformedWrites[i].pImageInfo) continue;
+-
+-        imageInfosNeeded += transformedWrites[i].descriptorCount;
+-    }
+-
+-    transformedImageInfos.resize(imageInfosNeeded);
+-
+-    size_t imageInfoIndex = 0;
+-    for (uint32_t i = 0; i < descriptorWriteCount; ++i) {
+-        if (!isDescriptorTypeImageInfo(transformedWrites[i].descriptorType)) continue;
+-        if (!transformedWrites[i].pImageInfo) continue;
+-
+-        for (uint32_t j = 0; j < transformedWrites[i].descriptorCount; ++j) {
+-            transformedImageInfos[imageInfoIndex] = transformedWrites[i].pImageInfo[j];
+-            ++imageInfoIndex;
++    if (pDescriptorWrites) {
++        for (uint32_t i = 0; i < descriptorWriteCount; ++i) {
++            const VkWriteDescriptorSet& write = pDescriptorWrites[i];
++            if (!isDescriptorTypeImageInfo(write.descriptorType)) continue;
++            if (!write.pImageInfo) continue;
++            if (write.descriptorCount == 0) continue;
++            hasImageWrites = true;
++            imageInfosNeeded += write.descriptorCount;
+         }
+-        transformedWrites[i].pImageInfo =
+-            &transformedImageInfos[imageInfoIndex - transformedWrites[i].descriptorCount];
+     }
+ 
+-    {
+-        // Validate and filter samplers
+-        std::lock_guard<std::recursive_mutex> lock(mLock);
+-        size_t imageInfoIndex = 0;
+-        for (uint32_t i = 0; i < descriptorWriteCount; ++i) {
+-            if (!isDescriptorTypeImageInfo(transformedWrites[i].descriptorType)) continue;
+-            if (!transformedWrites[i].pImageInfo) continue;
+-
+-            bool isImmutableSampler = descriptorBindingIsImmutableSampler(
+-                transformedWrites[i].dstSet, transformedWrites[i].dstBinding);
+-
+-            for (uint32_t j = 0; j < transformedWrites[i].descriptorCount; ++j) {
+-                if (isImmutableSampler) {
+-                    transformedImageInfos[imageInfoIndex].sampler = 0;
+-                }
+-                transformedImageInfos[imageInfoIndex] =
+-                    filterNonexistentSampler(transformedImageInfos[imageInfoIndex]);
+-                ++imageInfoIndex;
++    static thread_local DescriptorSetUpdateScratch scratch;
++    scratch.imageInfos.clear();
++    scratch.writes.clear();
++
++    bool filteredImageInfos = false;
++    if (hasImageWrites) {
++        scratch.imageInfos.resize(imageInfosNeeded);
++        {
++            std::lock_guard<std::recursive_mutex> lock(mLock);
++            size_t idx = 0;
++            for (uint32_t i = 0; i < descriptorWriteCount; ++i) {
++                const VkWriteDescriptorSet& write = pDescriptorWrites[i];
++                if (!isDescriptorTypeImageInfo(write.descriptorType) || !write.pImageInfo ||
++                    write.descriptorCount == 0) {
++                    continue;
++                }
++                bool isImmutableSampler =
++                    descriptorBindingIsImmutableSampler(write.dstSet, write.dstBinding);
++                for (uint32_t j = 0; j < write.descriptorCount; ++j) {
++                    VkDescriptorImageInfo imageInfo = write.pImageInfo[j];
++                    if (isImmutableSampler) {
++                        imageInfo.sampler = 0;
++                    }
++                    scratch.imageInfos[idx++] = filterNonexistentSampler(imageInfo);
++                }
+             }
+         }
++        filteredImageInfos = true;
+     }
+ 
+-    if (mFeatureInfo.hasVulkanBatchedDescriptorSetUpdate) {
+-        for (uint32_t i = 0; i < descriptorWriteCount; ++i) {
+-            VkDescriptorSet set = transformedWrites[i].dstSet;
+-            doEmulatedDescriptorWrite(&transformedWrites[i],
+-                                      gfxstream_vk_descriptor_set_from_handle(set)->reified);
++    if (batched) {
++        size_t imageOffset = 0;
++        if (pDescriptorWrites) {
++            for (uint32_t i = 0; i < descriptorWriteCount; ++i) {
++                const VkWriteDescriptorSet& src = pDescriptorWrites[i];
++                ReifiedDescriptorSet* reified =
++                    gfxstream_vk_descriptor_set_from_handle(src.dstSet)->reified;
++                if (isDescriptorTypeImageInfo(src.descriptorType) && src.pImageInfo &&
++                    src.descriptorCount > 0) {
++                    VkWriteDescriptorSet write = src;
++                    write.pImageInfo = &scratch.imageInfos[imageOffset];
++                    imageOffset += src.descriptorCount;
++                    doEmulatedDescriptorWrite(&write, reified);
++                } else {
++                    doEmulatedDescriptorWrite(&src, reified);
++                }
++            }
+         }
+-
+         for (uint32_t i = 0; i < descriptorCopyCount; ++i) {
+             doEmulatedDescriptorCopy(
+                 &pDescriptorCopies[i],
+                 gfxstream_vk_descriptor_set_from_handle(pDescriptorCopies[i].srcSet)->reified,
+                 gfxstream_vk_descriptor_set_from_handle(pDescriptorCopies[i].dstSet)->reified);
+         }
+-    } else {
+-        enc->vkUpdateDescriptorSets(device, descriptorWriteCount, transformedWrites.data(),
+-                                    descriptorCopyCount, pDescriptorCopies, true /* do lock */);
++        return;
++    }
++
++    const VkWriteDescriptorSet* writesToEncode = pDescriptorWrites;
++    if (filteredImageInfos) {
++        scratch.writes.resize(descriptorWriteCount);
++        size_t imageOffset = 0;
++        for (uint32_t i = 0; i < descriptorWriteCount; ++i) {
++            const VkWriteDescriptorSet& src = pDescriptorWrites[i];
++            scratch.writes[i] = src;
++            if (isDescriptorTypeImageInfo(src.descriptorType) && src.pImageInfo &&
++                src.descriptorCount > 0) {
++                scratch.writes[i].pImageInfo = &scratch.imageInfos[imageOffset];
++                imageOffset += src.descriptorCount;
++            }
++        }
++        writesToEncode = scratch.writes.data();
+     }
++    enc->vkUpdateDescriptorSets(device, descriptorWriteCount, writesToEncode, descriptorCopyCount,
++                                pDescriptorCopies, true /* do lock */);
+ }
+ 
+ void ResourceTracker::on_vkDestroyImage(void* context, VkDevice device, VkImage image,
+@@ -6375,20 +6475,30 @@
+     void* context, VkQueue queue, const std::vector<VkCommandBuffer>& workingSet) {
+     if (workingSet.empty()) return;
+ 
+-    std::vector<VkCommandBuffer> nextLevel;
+-    for (auto commandBuffer : workingSet) {
++    static thread_local std::vector<VkCommandBuffer> traversal;
++    static thread_local std::vector<VkCommandBuffer> pending;
++    traversal.clear();
++    pending.clear();
++    pending.insert(pending.end(), workingSet.begin(), workingSet.end());
++    while (!pending.empty()) {
++        VkCommandBuffer commandBuffer = pending.back();
++        pending.pop_back();
++        traversal.push_back(commandBuffer);
+         struct goldfish_VkCommandBuffer* cb =
+             gfxstream_vk_command_buffer_from_handle(commandBuffer);
+-        forAllObjects(cb->subObjects, [&nextLevel](void* secondary) {
+-            nextLevel.push_back((VkCommandBuffer)secondary);
++        if (!cb) {
++            continue;
++        }
++        forAllObjects(cb->subObjects, [](void* secondary) {
++            pending.push_back((VkCommandBuffer)secondary);
+         });
+     }
+ 
+-    flushCommandBufferPendingCommandsBottomUp(context, queue, nextLevel);
+-
+-    // After this point, everyone at the previous level has been flushed
+-    for (auto cmdbuf : workingSet) {
++    // After this point, everyone at the deeper levels has been flushed.
++    for (auto it = traversal.rbegin(); it != traversal.rend(); ++it) {
++        auto cmdbuf = *it;
+         struct goldfish_VkCommandBuffer* cb = gfxstream_vk_command_buffer_from_handle(cmdbuf);
++        if (!cb) continue;
+ 
+         // There's no pending commands here, skip. (case 1)
+         if (!cb->privateStream) continue;
+@@ -6468,14 +6578,16 @@
+ template <class VkSubmitInfoType>
+ void ResourceTracker::flushStagingStreams(void* context, VkQueue queue, uint32_t submitCount,
+                                           const VkSubmitInfoType* pSubmits) {
+-    std::vector<VkCommandBuffer> toFlush;
++    static thread_local std::vector<VkCommandBuffer> toFlush;
++    toFlush.clear();
+     for (uint32_t i = 0; i < submitCount; ++i) {
+         for (uint32_t j = 0; j < getCommandBufferCount(pSubmits[i]); ++j) {
+             toFlush.push_back(getCommandBuffer(pSubmits[i], j));
+         }
+     }
+ 
+-    std::unordered_set<VkDescriptorSet> pendingSets;
++    static thread_local std::vector<VkDescriptorSet> pendingSets;
++    pendingSets.clear();
+     collectAllPendingDescriptorSetsBottomUp(toFlush, pendingSets);
+     commitDescriptorSetUpdates(context, queue, pendingSets);
+ 
+@@ -6703,16 +6815,87 @@
+     // The scope of all these "pruned" submitInfos, semLists, etc.. must be at the level that
+     // the encoder queue submission will be called, otherwise the vector storage will go out of
+     // scope
+-    std::vector<VkSubmitInfoType> prunedSubmitInfos(submitCount);
+-    std::vector<std::vector<VkSemaphoreInfoType>> prunedWaitSemaphoreLists(submitCount);
+-    std::vector<std::vector<VkPipelineStageFlags>> prunedWaitDstStageMaskFlagLists(submitCount);
+-    std::vector<std::vector<VkSemaphoreInfoType>> prunedSignalSemaphoreLists(submitCount);
+-    std::vector<VkTimelineSemaphoreSubmitInfo> prunedTssis(submitCount);
+-    std::vector<std::vector<uint64_t>> prunedWaitSemaphoreValueLists(submitCount);
+-    std::vector<std::vector<uint64_t>> prunedSignalSemaphoreValueLists(submitCount);
++    std::vector<VkSubmitInfoType> prunedSubmitInfos;
++    std::vector<std::vector<VkSemaphoreInfoType>> prunedWaitSemaphoreLists;
++    std::vector<std::vector<VkPipelineStageFlags>> prunedWaitDstStageMaskFlagLists;
++    std::vector<std::vector<VkSemaphoreInfoType>> prunedSignalSemaphoreLists;
++    std::vector<VkTimelineSemaphoreSubmitInfo> prunedTssis;
++    std::vector<std::vector<uint64_t>> prunedWaitSemaphoreValueLists;
++    std::vector<std::vector<uint64_t>> prunedSignalSemaphoreValueLists;
+ 
++    bool simpleSubmit = true;
+     {
+-        std::unique_lock<std::recursive_mutex> lock(mLock);
++        std::lock_guard<std::recursive_mutex> lock(mLock);
++        for (uint32_t i = 0; i < submitCount && simpleSubmit; ++i) {
++            if (pSubmits[i].pNext != nullptr) {
++                simpleSubmit = false;
++                break;
++            }
++            for (uint32_t j = 0; j < getWaitSemaphoreCount(pSubmits[i]); ++j) {
++                VkSemaphore semaphore = getWaitSemaphore(pSubmits[i], j);
++                auto it = info_VkSemaphore.find(semaphore);
++                if (it == info_VkSemaphore.end()) {
++                    continue;
++                }
++                const auto& semInfo = it->second;
++                if (semInfo.isTimeline) {
++                    simpleSubmit = false;
++                    break;
++                }
++#ifdef VK_USE_PLATFORM_FUCHSIA
++                if (semInfo.eventHandle) {
++                    simpleSubmit = false;
++                    break;
++                }
++#endif
++#if defined(VK_USE_PLATFORM_ANDROID_KHR) || DETECT_OS_LINUX
++                if (semInfo.syncFd.has_value()) {
++                    simpleSubmit = false;
++                    break;
++                }
++#endif
++            }
++            for (uint32_t j = 0; j < getSignalSemaphoreCount(pSubmits[i]) && simpleSubmit; ++j) {
++                VkSemaphore semaphore = getSignalSemaphore(pSubmits[i], j);
++                auto it = info_VkSemaphore.find(semaphore);
++                if (it == info_VkSemaphore.end()) {
++                    continue;
++                }
++                const auto& semInfo = it->second;
++                if (semInfo.isTimeline) {
++                    simpleSubmit = false;
++                    break;
++                }
++#ifdef VK_USE_PLATFORM_FUCHSIA
++                if (semInfo.eventHandle) {
++                    simpleSubmit = false;
++                    break;
++                }
++#endif
++#if defined(VK_USE_PLATFORM_ANDROID_KHR) || DETECT_OS_LINUX
++                if (semInfo.syncFd.value_or(-1) >= 0) {
++                    simpleSubmit = false;
++                    break;
++                }
++#endif
++            }
++        }
++    }
++
++    const VkSubmitInfoType* submitsToEncode = pSubmits;
++    if (!simpleSubmit) {
++        prunedSubmitInfos.resize(submitCount);
++        prunedWaitSemaphoreLists.resize(submitCount);
++        prunedWaitDstStageMaskFlagLists.resize(submitCount);
++        prunedSignalSemaphoreLists.resize(submitCount);
++        prunedTssis.resize(submitCount);
++        prunedWaitSemaphoreValueLists.resize(submitCount);
++        prunedSignalSemaphoreValueLists.resize(submitCount);
++        submitsToEncode = prunedSubmitInfos.data();
++
++        std::vector<VkSemaphore> waitSemsToRemove;
++        std::vector<VkSemaphore> signalSemsToRemove;
++        std::lock_guard<std::recursive_mutex> lock(mLock);
+ 
+         // VkTimelineSemaphoreSubmitInfo must be ignored if there are no timeline semaphores given
+         // with the submit.
+@@ -6720,8 +6903,8 @@
+         bool hasTimelineSemaphores = false;
+ 
+         for (uint32_t i = 0; i < submitCount; ++i) {
+-            std::vector<VkSemaphore> waitSemsToRemove;
+-            std::vector<VkSemaphore> signalSemsToRemove;
++            waitSemsToRemove.clear();
++            signalSemsToRemove.clear();
+             for (uint32_t j = 0; j < getWaitSemaphoreCount(pSubmits[i]); ++j) {
+                 VkSemaphore semaphore = getWaitSemaphore(pSubmits[i], j);
+                 auto it = info_VkSemaphore.find(semaphore);
+@@ -6832,7 +7015,7 @@
+ #endif
+ 
+     // The main queue submission
+-    input_result = vkQueueSubmitEnc(enc, queue, submitCount, prunedSubmitInfos.data(), fence);
++    input_result = vkQueueSubmitEnc(enc, queue, submitCount, submitsToEncode, fence);
+     if (input_result != VK_SUCCESS) return input_result;
+ 
+     int externalFenceFdToSignal = -1;
+@@ -7118,6 +7301,17 @@
+         VkDescriptorType descType = entry.descriptorType;
+ 
+         info.templateEntries[i] = entry;
++        if (info.templateEntries[i].stride == 0) {
++            if (isDescriptorTypeImageInfo(descType)) {
++                info.templateEntries[i].stride = sizeof(VkDescriptorImageInfo);
++            } else if (isDescriptorTypeBufferInfo(descType)) {
++                info.templateEntries[i].stride = sizeof(VkDescriptorBufferInfo);
++            } else if (isDescriptorTypeBufferView(descType)) {
++                info.templateEntries[i].stride = sizeof(VkBufferView);
++            } else if (isDescriptorTypeAccelerationStructure(descType)) {
++                info.templateEntries[i].stride = sizeof(VkAccelerationStructureKHR);
++            }
++        }
+ 
+         if (isDescriptorTypeInlineUniformBlock(descType)) {
+             info.inlineUniformBlockBytesPerBlocks[inlineUniformBlockIndex] = descCount;
+@@ -7175,32 +7369,102 @@
+     uint8_t* userBuffer = (uint8_t*)pData;
+     if (!userBuffer) return;
+ 
+-    // TODO: Make this thread safe
+-    std::unique_lock<std::recursive_mutex> lock(mLock);
++    const bool batched = mFeatureInfo.hasVulkanBatchedDescriptorSetUpdate;
+ 
+-    auto it = info_VkDescriptorUpdateTemplate.find(descriptorUpdateTemplate);
+-    if (it == info_VkDescriptorUpdateTemplate.end()) {
+-        return;
+-    }
++    uint32_t templateEntryCount = 0;
++    VkDescriptorUpdateTemplateEntry* templateEntries = nullptr;
++    uint32_t imageInfoCount = 0;
++    uint32_t bufferInfoCount = 0;
++    uint32_t bufferViewCount = 0;
++    uint32_t inlineUniformBlockBufferSize = 0;
++    uint32_t* imageInfoIndices = nullptr;
++    uint32_t* bufferInfoIndices = nullptr;
++    uint32_t* bufferViewIndices = nullptr;
++    VkDescriptorImageInfo* imageInfos = nullptr;
++    VkDescriptorBufferInfo* bufferInfos = nullptr;
++    VkBufferView* bufferViews = nullptr;
++    uint8_t* inlineUniformBlockBuffer = nullptr;
++    uint32_t* inlineUniformBlockBytesPerBlocks = nullptr;
++    ReifiedDescriptorSet* reified = nullptr;
+ 
+-    auto& info = it->second;
++    // TODO: Make this thread safe (matches the existing template update locking scope).
++    {
++        std::lock_guard<std::recursive_mutex> lock(mLock);
++        auto it = info_VkDescriptorUpdateTemplate.find(descriptorUpdateTemplate);
++        if (it == info_VkDescriptorUpdateTemplate.end()) {
++            return;
++        }
+ 
+-    uint32_t templateEntryCount = info.templateEntryCount;
+-    VkDescriptorUpdateTemplateEntry* templateEntries = info.templateEntries;
++        auto& info = it->second;
++        templateEntryCount = info.templateEntryCount;
++        templateEntries = info.templateEntries;
++        if (batched) {
++            struct goldfish_VkDescriptorSet* ds =
++                gfxstream_vk_descriptor_set_from_handle(descriptorSet);
++            reified = ds ? ds->reified : nullptr;
++            if (!reified) {
++                return;
++            }
++        } else {
++            imageInfoCount = info.imageInfoCount;
++            bufferInfoCount = info.bufferInfoCount;
++            bufferViewCount = info.bufferViewCount;
++            inlineUniformBlockBufferSize =
++                static_cast<uint32_t>(info.inlineUniformBlockBuffer.size());
++            imageInfoIndices = info.imageInfoIndices;
++            bufferInfoIndices = info.bufferInfoIndices;
++            bufferViewIndices = info.bufferViewIndices;
++            imageInfos = info.imageInfos;
++            bufferInfos = info.bufferInfos;
++            bufferViews = info.bufferViews;
++            inlineUniformBlockBuffer = info.inlineUniformBlockBuffer.data();
++            inlineUniformBlockBytesPerBlocks = info.inlineUniformBlockBytesPerBlocks.data();
++        }
++    }
+ 
+-    uint32_t imageInfoCount = info.imageInfoCount;
+-    uint32_t bufferInfoCount = info.bufferInfoCount;
+-    uint32_t bufferViewCount = info.bufferViewCount;
+-    uint32_t* imageInfoIndices = info.imageInfoIndices;
+-    uint32_t* bufferInfoIndices = info.bufferInfoIndices;
+-    uint32_t* bufferViewIndices = info.bufferViewIndices;
+-    VkDescriptorImageInfo* imageInfos = info.imageInfos;
+-    VkDescriptorBufferInfo* bufferInfos = info.bufferInfos;
+-    VkBufferView* bufferViews = info.bufferViews;
+-    uint8_t* inlineUniformBlockBuffer = info.inlineUniformBlockBuffer.data();
+-    uint32_t* inlineUniformBlockBytesPerBlocks = info.inlineUniformBlockBytesPerBlocks.data();
++    if (batched) {
++        for (uint32_t i = 0; i < templateEntryCount; ++i) {
++            const auto& entry = templateEntries[i];
++            VkDescriptorType descType = entry.descriptorType;
++            uint32_t dstBinding = entry.dstBinding;
++            uint32_t dstArrayElement = entry.dstArrayElement;
++            uint32_t descCount = entry.descriptorCount;
++            size_t offset = entry.offset;
++            size_t stride = entry.stride;
+ 
+-    lock.unlock();
++            if (isDescriptorTypeImageInfo(descType)) {
++                if (!stride) stride = sizeof(VkDescriptorImageInfo);
++                doEmulatedDescriptorImageInfoWriteFromTemplate(
++                    descType, dstBinding, dstArrayElement, descCount,
++                    reinterpret_cast<const VkDescriptorImageInfo*>(userBuffer + offset), stride,
++                    reified);
++            } else if (isDescriptorTypeBufferInfo(descType)) {
++                if (!stride) stride = sizeof(VkDescriptorBufferInfo);
++                doEmulatedDescriptorBufferInfoWriteFromTemplate(
++                    descType, dstBinding, dstArrayElement, descCount,
++                    reinterpret_cast<const VkDescriptorBufferInfo*>(userBuffer + offset), stride,
++                    reified);
++            } else if (isDescriptorTypeBufferView(descType)) {
++                if (!stride) stride = sizeof(VkBufferView);
++                doEmulatedDescriptorBufferViewWriteFromTemplate(
++                    descType, dstBinding, dstArrayElement, descCount,
++                    reinterpret_cast<const VkBufferView*>(userBuffer + offset), stride, reified);
++            } else if (isDescriptorTypeInlineUniformBlock(descType)) {
++                doEmulatedDescriptorInlineUniformBlockFromTemplate(
++                    descType, dstBinding, dstArrayElement, descCount, userBuffer + offset,
++                    reified);
++            } else if (isDescriptorTypeAccelerationStructure(descType)) {
++                if (!stride) stride = sizeof(VkAccelerationStructureKHR);
++                doEmulatedDescriptorAccelerationStructureWriteFromTemplate(
++                    descType, dstBinding, dstArrayElement, descCount, userBuffer + offset, stride,
++                    reified);
++            } else {
++                mesa_loge("%s: FATAL: Unknown descriptor type %d\n", __func__, descType);
++                abort();
++            }
++        }
++        return;
++    }
+ 
+     size_t currImageInfoOffset = 0;
+     size_t currBufferInfoOffset = 0;
+@@ -7208,28 +7472,22 @@
+     size_t inlineUniformBlockOffset = 0;
+     size_t inlineUniformBlockIdx = 0;
+ 
+-    struct goldfish_VkDescriptorSet* ds = gfxstream_vk_descriptor_set_from_handle(descriptorSet);
+-    ReifiedDescriptorSet* reified = ds->reified;
+-
+-    bool batched = mFeatureInfo.hasVulkanBatchedDescriptorSetUpdate;
+-
+     for (uint32_t i = 0; i < templateEntryCount; ++i) {
+         const auto& entry = templateEntries[i];
+         VkDescriptorType descType = entry.descriptorType;
+         uint32_t dstBinding = entry.dstBinding;
++        (void)dstBinding;
+ 
+         auto offset = entry.offset;
+         auto stride = entry.stride;
+         auto dstArrayElement = entry.dstArrayElement;
++        (void)dstArrayElement;
+ 
+         uint32_t descCount = entry.descriptorCount;
+ 
+         if (isDescriptorTypeImageInfo(descType)) {
+             if (!stride) stride = sizeof(VkDescriptorImageInfo);
+ 
+-            const VkDescriptorImageInfo* currImageInfoBegin =
+-                (const VkDescriptorImageInfo*)((uint8_t*)imageInfos + currImageInfoOffset);
+-
+             for (uint32_t j = 0; j < descCount; ++j) {
+                 const VkDescriptorImageInfo* user =
+                     (const VkDescriptorImageInfo*)(userBuffer + offset + j * stride);
+@@ -7238,17 +7496,9 @@
+                        sizeof(VkDescriptorImageInfo));
+                 currImageInfoOffset += sizeof(VkDescriptorImageInfo);
+             }
+-
+-            if (batched) {
+-                doEmulatedDescriptorImageInfoWriteFromTemplate(
+-                    descType, dstBinding, dstArrayElement, descCount, currImageInfoBegin, reified);
+-            }
+         } else if (isDescriptorTypeBufferInfo(descType)) {
+             if (!stride) stride = sizeof(VkDescriptorBufferInfo);
+ 
+-            const VkDescriptorBufferInfo* currBufferInfoBegin =
+-                (const VkDescriptorBufferInfo*)((uint8_t*)bufferInfos + currBufferInfoOffset);
+-
+             for (uint32_t j = 0; j < descCount; ++j) {
+                 const VkDescriptorBufferInfo* user =
+                     (const VkDescriptorBufferInfo*)(userBuffer + offset + j * stride);
+@@ -7258,29 +7508,15 @@
+ 
+                 currBufferInfoOffset += sizeof(VkDescriptorBufferInfo);
+             }
+-
+-            if (batched) {
+-                doEmulatedDescriptorBufferInfoWriteFromTemplate(
+-                    descType, dstBinding, dstArrayElement, descCount, currBufferInfoBegin, reified);
+-            }
+-
+         } else if (isDescriptorTypeBufferView(descType)) {
+             if (!stride) stride = sizeof(VkBufferView);
+ 
+-            const VkBufferView* currBufferViewBegin =
+-                (const VkBufferView*)((uint8_t*)bufferViews + currBufferViewOffset);
+-
+             for (uint32_t j = 0; j < descCount; ++j) {
+                 const VkBufferView* user = (const VkBufferView*)(userBuffer + offset + j * stride);
+ 
+                 memcpy(((uint8_t*)bufferViews) + currBufferViewOffset, user, sizeof(VkBufferView));
+                 currBufferViewOffset += sizeof(VkBufferView);
+             }
+-
+-            if (batched) {
+-                doEmulatedDescriptorBufferViewWriteFromTemplate(
+-                    descType, dstBinding, dstArrayElement, descCount, currBufferViewBegin, reified);
+-            }
+         } else if (isDescriptorTypeInlineUniformBlock(descType)) {
+             uint32_t inlineUniformBlockBytesPerBlock =
+                 inlineUniformBlockBytesPerBlocks[inlineUniformBlockIdx];
+@@ -7290,54 +7526,20 @@
+                    inlineUniformBlockBytesPerBlock);
+             inlineUniformBlockIdx++;
+             inlineUniformBlockOffset += inlineUniformBlockBytesPerBlock;
+-
+-            if (batched) {
+-                doEmulatedDescriptorInlineUniformBlockFromTemplate(
+-                    descType, dstBinding, dstArrayElement, descCount,
+-                    currInlineUniformBlockBufferBegin, reified);
+-            }
+         } else if (isDescriptorTypeAccelerationStructure(descType)) {
+-            if (!stride) stride = sizeof(VkAccelerationStructureKHR);
+-            std::vector<VkAccelerationStructureKHR> accelerationStructures(descCount);
+-            for (uint32_t j = 0; j < descCount; ++j) {
+-                accelerationStructures[j] =
+-                    *reinterpret_cast<const VkAccelerationStructureKHR*>(userBuffer + offset +
+-                                                                        j * stride);
+-            }
+-            if (batched) {
+-                VkWriteDescriptorSetAccelerationStructureKHR asInfo = {
+-                    VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR,
+-                    nullptr,
+-                    descCount,
+-                    accelerationStructures.data(),
+-                };
+-                VkWriteDescriptorSet write = {
+-                    VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+-                    &asInfo,
+-                    VK_NULL_HANDLE,
+-                    dstBinding,
+-                    dstArrayElement,
+-                    descCount,
+-                    descType,
+-                    nullptr,
+-                    nullptr,
+-                    nullptr,
+-                };
+-                doEmulatedDescriptorWrite(&write, reified);
+-            }
++            // Non-batched template updates do not forward acceleration structures via the
++            // sized2 path.
+         } else {
+             mesa_loge("%s: FATAL: Unknown descriptor type %d\n", __func__, descType);
+             abort();
+         }
+     }
+ 
+-    if (batched) return;
+-
+     enc->vkUpdateDescriptorSetWithTemplateSized2GOOGLE(
+         device, descriptorSet, descriptorUpdateTemplate, imageInfoCount, bufferInfoCount,
+-        bufferViewCount, static_cast<uint32_t>(info.inlineUniformBlockBuffer.size()),
+-        imageInfoIndices, bufferInfoIndices, bufferViewIndices, imageInfos, bufferInfos,
+-        bufferViews, inlineUniformBlockBuffer, true /* do lock */);
++        bufferViewCount, inlineUniformBlockBufferSize, imageInfoIndices, bufferInfoIndices,
++        bufferViewIndices, imageInfos, bufferInfos, bufferViews, inlineUniformBlockBuffer,
++        true /* do lock */);
+ }
+ 
+ void ResourceTracker::on_vkUpdateDescriptorSetWithTemplateKHR(
+@@ -7402,14 +7604,24 @@
+     }
+ }
+ 
++struct PushDescriptorTemplateScratch {
++    std::vector<VkWriteDescriptorSet> writes;
++    std::vector<VkDescriptorImageInfo> imageInfos;
++    std::vector<VkDescriptorBufferInfo> bufferInfos;
++    std::vector<VkBufferView> bufferViews;
++    std::vector<VkWriteDescriptorSetInlineUniformBlock> inlineUniformBlocks;
++};
++
+ void ResourceTracker::on_vkCmdPushDescriptorSet(void* context, VkCommandBuffer commandBuffer,
+                                                 VkPipelineBindPoint pipelineBindPoint,
+                                                 VkPipelineLayout layout, uint32_t set,
+                                                 uint32_t descriptorWriteCount,
+                                                 const VkWriteDescriptorSet* pDescriptorWrites) {
+     VkEncoder* enc = (VkEncoder*)context;
+-    std::vector<VkDescriptorImageInfo> transformedImageInfos;
+-    std::vector<VkWriteDescriptorSet> transformedWrites;
++    static thread_local std::vector<VkDescriptorImageInfo> transformedImageInfos;
++    static thread_local std::vector<VkWriteDescriptorSet> transformedWrites;
++    transformedImageInfos.clear();
++    transformedWrites.clear();
+     sanitizePushDescriptorWrites(descriptorWriteCount, pDescriptorWrites, transformedWrites,
+                                  transformedImageInfos);
+     enc->vkCmdPushDescriptorSet(commandBuffer, pipelineBindPoint, layout, set, descriptorWriteCount,
+@@ -7444,8 +7656,10 @@
+     const VkPushDescriptorSetInfo* pPushDescriptorSetInfo) {
+     if (!pPushDescriptorSetInfo) return;
+     VkEncoder* enc = (VkEncoder*)context;
+-    std::vector<VkDescriptorImageInfo> transformedImageInfos;
+-    std::vector<VkWriteDescriptorSet> transformedWrites;
++    static thread_local std::vector<VkDescriptorImageInfo> transformedImageInfos;
++    static thread_local std::vector<VkWriteDescriptorSet> transformedWrites;
++    transformedImageInfos.clear();
++    transformedWrites.clear();
+     sanitizePushDescriptorWrites(pPushDescriptorSetInfo->descriptorWriteCount,
+                                  pPushDescriptorSetInfo->pDescriptorWrites, transformedWrites,
+                                  transformedImageInfos);
+@@ -7470,13 +7684,20 @@
+     if (!pPushDescriptorSetWithTemplateInfo) return;
+     const uint8_t* userBuffer =
+         static_cast<const uint8_t*>(pPushDescriptorSetWithTemplateInfo->pData);
++    VkEncoder* enc = (VkEncoder*)context;
+ 
+     VkPipelineBindPoint pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+-    std::vector<VkWriteDescriptorSet> writes;
+-    std::vector<VkDescriptorImageInfo> imageInfos;
+-    std::vector<VkDescriptorBufferInfo> bufferInfos;
+-    std::vector<VkBufferView> bufferViews;
+-    std::vector<VkWriteDescriptorSetInlineUniformBlock> inlineUniformBlocks;
++    static thread_local PushDescriptorTemplateScratch scratch;
++    auto& writes = scratch.writes;
++    auto& imageInfos = scratch.imageInfos;
++    auto& bufferInfos = scratch.bufferInfos;
++    auto& bufferViews = scratch.bufferViews;
++    auto& inlineUniformBlocks = scratch.inlineUniformBlocks;
++    writes.clear();
++    imageInfos.clear();
++    bufferInfos.clear();
++    bufferViews.clear();
++    inlineUniformBlocks.clear();
+ 
+     {
+         std::lock_guard<std::recursive_mutex> lock(mLock);
+@@ -7527,9 +7748,17 @@
+                 if (!stride) stride = sizeof(VkDescriptorImageInfo);
+                 write.pImageInfo = &imageInfos[currImageInfoIndex];
+                 for (uint32_t j = 0; j < descCount; ++j) {
+-                    imageInfos[currImageInfoIndex++] =
+-                        *reinterpret_cast<const VkDescriptorImageInfo*>(userBuffer + offset +
+-                                                                        j * stride);
++                    VkDescriptorImageInfo imgInfo = *reinterpret_cast<const VkDescriptorImageInfo*>(
++                        userBuffer + offset + j * stride);
++                    if (descType == VK_DESCRIPTOR_TYPE_SAMPLER) {
++                        imgInfo.imageView = VK_NULL_HANDLE;
++                        imgInfo = filterNonexistentSampler(imgInfo);
++                    } else if (descType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
++                        imgInfo = filterNonexistentSampler(imgInfo);
++                    } else {
++                        imgInfo.sampler = VK_NULL_HANDLE;
++                    }
++                    imageInfos[currImageInfoIndex++] = imgInfo;
+                 }
+             } else if (isDescriptorTypeBufferInfo(descType)) {
+                 if (!stride) stride = sizeof(VkDescriptorBufferInfo);
+@@ -7562,10 +7791,11 @@
+ 
+     if (!pPushDescriptorSetWithTemplateInfo->pNext &&
+         pPushDescriptorSetWithTemplateInfo->layout != VK_NULL_HANDLE) {
+-        on_vkCmdPushDescriptorSet(context, commandBuffer, pipelineBindPoint,
+-                                  pPushDescriptorSetWithTemplateInfo->layout,
+-                                  pPushDescriptorSetWithTemplateInfo->set,
+-                                  static_cast<uint32_t>(writes.size()), writes.data());
++        enc->vkCmdPushDescriptorSet(commandBuffer, pipelineBindPoint,
++                                    pPushDescriptorSetWithTemplateInfo->layout,
++                                    pPushDescriptorSetWithTemplateInfo->set,
++                                    static_cast<uint32_t>(writes.size()), writes.data(),
++                                    true /* do lock */);
+         return;
+     }
+ 
+@@ -7587,7 +7817,7 @@
+         .descriptorWriteCount = static_cast<uint32_t>(writes.size()),
+         .pDescriptorWrites = writes.data(),
+     };
+-    on_vkCmdPushDescriptorSet2(context, commandBuffer, &pushInfo);
++    enc->vkCmdPushDescriptorSet2(commandBuffer, &pushInfo, true /* do lock */);
+ }
+ 
+ void ResourceTracker::on_vkCmdPushDescriptorSetWithTemplate2KHR(
+@@ -8125,40 +8355,61 @@
+     uint32_t imageMemoryBarrierCount, const VkImageMemoryBarrier* pImageMemoryBarriers) {
+     VkEncoder* enc = (VkEncoder*)context;
+ 
+-    std::vector<VkImageMemoryBarrier> updatedImageMemoryBarriers;
+-    updatedImageMemoryBarriers.reserve(imageMemoryBarrierCount);
+-    for (uint32_t i = 0; i < imageMemoryBarrierCount; i++) {
+-        VkImageMemoryBarrier barrier = pImageMemoryBarriers[i];
+-
+ #ifdef VK_USE_PLATFORM_ANDROID_KHR
+-        // Unfortunetly, Android does not yet have a mechanism for sharing the expected
+-        // VkImageLayout when passing around AHardwareBuffer-s so many existing users
+-        // that import AHardwareBuffer-s into VkImage-s/VkDeviceMemory-s simply use
+-        // VK_IMAGE_LAYOUT_UNDEFINED. However, the Vulkan spec's image layout transition
+-        // sections says "If the old layout is VK_IMAGE_LAYOUT_UNDEFINED, the contents of
+-        // that range may be discarded." Some Vulkan drivers have been observed to actually
+-        // perform the discard which leads to AHardwareBuffer-s being unintentionally
+-        // cleared. See go/ahb-vkimagelayout for more information.
++    // Unfortunetly, Android does not yet have a mechanism for sharing the expected
++    // VkImageLayout when passing around AHardwareBuffer-s so many existing users
++    // that import AHardwareBuffer-s into VkImage-s/VkDeviceMemory-s simply use
++    // VK_IMAGE_LAYOUT_UNDEFINED. However, the Vulkan spec's image layout transition
++    // sections says "If the old layout is VK_IMAGE_LAYOUT_UNDEFINED, the contents of
++    // that range may be discarded." Some Vulkan drivers have been observed to actually
++    // perform the discard which leads to AHardwareBuffer-s being unintentionally
++    // cleared. See go/ahb-vkimagelayout for more information.
++    bool needsLayoutWorkaround = false;
++    for (uint32_t i = 0; i < imageMemoryBarrierCount; i++) {
++        const VkImageMemoryBarrier& barrier = pImageMemoryBarriers[i];
+         if (barrier.srcQueueFamilyIndex != barrier.dstQueueFamilyIndex &&
+             (barrier.srcQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL ||
+              barrier.srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT) &&
+             barrier.oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+-            // This is not a complete solution as the Vulkan spec does not require that
+-            // Vulkan drivers perform a no-op in the case when oldLayout equals newLayout
+-            // but this has been observed to be enough to work for now to avoid clearing
+-            // out images.
+-            // TODO(b/236179843): figure out long term solution.
+-            barrier.oldLayout = barrier.newLayout;
++            needsLayoutWorkaround = true;
++            break;
+         }
+-#endif
+-
+-        updatedImageMemoryBarriers.push_back(barrier);
+     }
++    if (needsLayoutWorkaround) {
++        VkImageMemoryBarrier stackBarriers[16];
++        std::vector<VkImageMemoryBarrier> heapBarriers;
++        VkImageMemoryBarrier* updatedImageMemoryBarriers = stackBarriers;
++        if (imageMemoryBarrierCount > 16) {
++            heapBarriers.resize(imageMemoryBarrierCount);
++            updatedImageMemoryBarriers = heapBarriers.data();
++        }
++        for (uint32_t i = 0; i < imageMemoryBarrierCount; i++) {
++            VkImageMemoryBarrier barrier = pImageMemoryBarriers[i];
++            if (barrier.srcQueueFamilyIndex != barrier.dstQueueFamilyIndex &&
++                (barrier.srcQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL ||
++                 barrier.srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT) &&
++                barrier.oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
++                // This is not a complete solution as the Vulkan spec does not require that
++                // Vulkan drivers perform a no-op in the case when oldLayout equals newLayout
++                // but this has been observed to be enough to work for now to avoid clearing
++                // out images.
++                // TODO(b/236179843): figure out long term solution.
++                barrier.oldLayout = barrier.newLayout;
++            }
++            updatedImageMemoryBarriers[i] = barrier;
++        }
++        enc->vkCmdPipelineBarrier(commandBuffer, srcStageMask, dstStageMask, dependencyFlags,
++                                  memoryBarrierCount, pMemoryBarriers, bufferMemoryBarrierCount,
++                                  pBufferMemoryBarriers, imageMemoryBarrierCount,
++                                  updatedImageMemoryBarriers, true /* do lock */);
++        return;
++    }
++#endif
+ 
+     enc->vkCmdPipelineBarrier(commandBuffer, srcStageMask, dstStageMask, dependencyFlags,
+                               memoryBarrierCount, pMemoryBarriers, bufferMemoryBarrierCount,
+-                              pBufferMemoryBarriers, updatedImageMemoryBarriers.size(),
+-                              updatedImageMemoryBarriers.data(), true /* do lock */);
++                              pBufferMemoryBarriers, imageMemoryBarrierCount, pImageMemoryBarriers,
++                              true /* do lock */);
+ }
+ 
+ void ResourceTracker::on_vkCmdClearColorImage(void* context, VkCommandBuffer commandBuffer,
+diff --git a/src/gfxstream/guest/vulkan_enc/DescriptorSetVirtualization.cpp b/src/gfxstream/guest/vulkan_enc/DescriptorSetVirtualization.cpp
+--- a/src/gfxstream/guest/vulkan_enc/DescriptorSetVirtualization.cpp
++++ b/src/gfxstream/guest/vulkan_enc/DescriptorSetVirtualization.cpp
+@@ -19,6 +19,7 @@
+     set->setLayout = VK_NULL_HANDLE;
+     set->poolId = -1;
+     set->allocationPending = false;
++    set->hasPendingWrites = false;
+     set->allWrites.bindings.clear();
+     set->pendingWriteArrayRanges.clear();
+ }
+@@ -212,6 +213,7 @@
+     set->pool = pool;
+     set->setLayout = setLayout;
+     set->allocationPending = true;
++    set->hasPendingWrites = false;
+     set->bindings = layoutInfo.bindings;
+ }
+ 
+@@ -272,9 +274,14 @@
+             mesa_loge("%s: did not find inline uniform block\n", __func__);
+             return;
+         }
+-        writeInlineUniformBlockBytes(toWrite->allWrites, dstBinding, dstArrayElement,
+-                                     descInlineUniformBlock->pData,
+-                                     descInlineUniformBlock->dataSize);
++        if (descInlineUniformBlock) {
++            writeInlineUniformBlockBytes(toWrite->allWrites, dstBinding, dstArrayElement,
++                                         descInlineUniformBlock->pData,
++                                         descInlineUniformBlock->dataSize);
++            if (descInlineUniformBlock->dataSize > 0) {
++                toWrite->hasPendingWrites = true;
++            }
++        }
+     } else if (isDescriptorTypeAccelerationStructure(descType)) {
+         const VkWriteDescriptorSetAccelerationStructureKHR* descAccelerationStructure = nullptr;
+         const auto* pNext = static_cast<const VkBaseInStructure*>(write->pNext);
+@@ -292,19 +299,22 @@
+             return;
+         }
+         forEachDescriptorBindingElement<CopyDirection::WriteToTable>(
+-            toWrite->allWrites, dstBinding, dstArrayElement, descriptorCount,
+-            [&](DescriptorBindingWrite& bindingWrite, DescriptorBindingElementWrite& entry,
+-                uint32_t i) {
+-                entry.accelerationStructure =
+-                    descAccelerationStructure->pAccelerationStructures
+-                        ? descAccelerationStructure->pAccelerationStructures[i]
+-                        : VK_NULL_HANDLE;
+-                entry.dstArrayElement = dstArrayElement + i;
+-                entry.type = DescriptorWriteType::AccelerationStructure;
+-                bindingWrite.descriptorType = descType;
+-                entry.alive = std::weak_ptr<bool>();
+-                entry.samplerAlive = std::weak_ptr<bool>();
+-            });
++        toWrite->allWrites, dstBinding, dstArrayElement, descriptorCount,
++        [&](DescriptorBindingWrite& bindingWrite, DescriptorBindingElementWrite& entry,
++            uint32_t i) {
++            entry.accelerationStructure =
++                descAccelerationStructure->pAccelerationStructures
++                    ? descAccelerationStructure->pAccelerationStructures[i]
++                    : VK_NULL_HANDLE;
++            entry.dstArrayElement = dstArrayElement + i;
++            entry.type = DescriptorWriteType::AccelerationStructure;
++            bindingWrite.descriptorType = descType;
++            entry.alive = std::weak_ptr<bool>();
++            entry.samplerAlive = std::weak_ptr<bool>();
++        });
++        if (descriptorCount > 0) {
++            toWrite->hasPendingWrites = true;
++        }
+     }
+ }
+ 
+@@ -335,17 +345,27 @@
+         writeDescriptorBindingElements(dstTable, copy->dstBinding, copy->dstArrayElement,
+                                     copy->descriptorCount, elementsToCopy.data());
+     }
++    dst->hasPendingWrites = true;
+ }
+ 
+ void doEmulatedDescriptorImageInfoWriteFromTemplate(VkDescriptorType descType, uint32_t binding,
+                                                     uint32_t dstArrayElement, uint32_t count,
+                                                     const VkDescriptorImageInfo* imageInfos,
+-                                                    ReifiedDescriptorSet* set) {
++                                                    size_t stride, ReifiedDescriptorSet* set) {
++    if (count > 0) {
++        set->hasPendingWrites = true;
++    }
++    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(imageInfos);
+     forEachDescriptorBindingElement<CopyDirection::WriteToTable>(
+         set->allWrites, binding, dstArrayElement, count,
+         [&](DescriptorBindingWrite& bindingWrite, DescriptorBindingElementWrite& entry,
+             uint32_t i) {
+-            entry.imageInfo = imageInfos[i];
++            if (stride == sizeof(VkDescriptorImageInfo)) {
++                entry.imageInfo = imageInfos[i];
++            } else {
++                memcpy(&entry.imageInfo, bytes + static_cast<size_t>(i) * stride,
++                       sizeof(VkDescriptorImageInfo));
++            }
+             entry.type = DescriptorWriteType::ImageInfo;
+             bindingWrite.descriptorType = descType;
+             auto* imageView = gfxstream_vk_image_view_from_handle(entry.imageInfo.imageView);
+@@ -355,15 +375,32 @@
+         });
+ }
+ 
++void doEmulatedDescriptorImageInfoWriteFromTemplate(VkDescriptorType descType, uint32_t binding,
++                                                    uint32_t dstArrayElement, uint32_t count,
++                                                    const VkDescriptorImageInfo* imageInfos,
++                                                    ReifiedDescriptorSet* set) {
++    doEmulatedDescriptorImageInfoWriteFromTemplate(descType, binding, dstArrayElement, count,
++                                                   imageInfos, sizeof(VkDescriptorImageInfo), set);
++}
++
+ void doEmulatedDescriptorBufferInfoWriteFromTemplate(VkDescriptorType descType, uint32_t binding,
+                                                      uint32_t dstArrayElement, uint32_t count,
+                                                      const VkDescriptorBufferInfo* bufferInfos,
+-                                                     ReifiedDescriptorSet* set) {
++                                                     size_t stride, ReifiedDescriptorSet* set) {
++    if (count > 0) {
++        set->hasPendingWrites = true;
++    }
++    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(bufferInfos);
+     forEachDescriptorBindingElement<CopyDirection::WriteToTable>(
+         set->allWrites, binding, dstArrayElement, count,
+         [&](DescriptorBindingWrite& bindingWrite, DescriptorBindingElementWrite& entry,
+             uint32_t i) {
+-            entry.bufferInfo = bufferInfos[i];
++            if (stride == sizeof(VkDescriptorBufferInfo)) {
++                entry.bufferInfo = bufferInfos[i];
++            } else {
++                memcpy(&entry.bufferInfo, bytes + static_cast<size_t>(i) * stride,
++                       sizeof(VkDescriptorBufferInfo));
++            }
+             entry.type = DescriptorWriteType::BufferInfo;
+             bindingWrite.descriptorType = descType;
+             auto* buffer = gfxstream_vk_buffer_from_handle(entry.bufferInfo.buffer);
+@@ -371,19 +408,71 @@
+         });
+ }
+ 
++void doEmulatedDescriptorBufferInfoWriteFromTemplate(VkDescriptorType descType, uint32_t binding,
++                                                     uint32_t dstArrayElement, uint32_t count,
++                                                     const VkDescriptorBufferInfo* bufferInfos,
++                                                     ReifiedDescriptorSet* set) {
++    doEmulatedDescriptorBufferInfoWriteFromTemplate(descType, binding, dstArrayElement, count,
++                                                    bufferInfos, sizeof(VkDescriptorBufferInfo),
++                                                    set);
++}
++
+ void doEmulatedDescriptorBufferViewWriteFromTemplate(VkDescriptorType descType, uint32_t binding,
+                                                      uint32_t dstArrayElement, uint32_t count,
+-                                                     const VkBufferView* bufferViews,
++                                                     const VkBufferView* bufferViews, size_t stride,
+                                                      ReifiedDescriptorSet* set) {
++    if (count > 0) {
++        set->hasPendingWrites = true;
++    }
++    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(bufferViews);
+     forEachDescriptorBindingElement<CopyDirection::WriteToTable>(
+         set->allWrites, binding, dstArrayElement, count,
+         [&](DescriptorBindingWrite& bindingWrite, DescriptorBindingElementWrite& entry,
+             uint32_t i) {
+-            entry.bufferView = bufferViews[i];
++            VkBufferView bufferView;
++            if (stride == sizeof(VkBufferView)) {
++                bufferView = bufferViews[i];
++            } else {
++                memcpy(&bufferView, bytes + static_cast<size_t>(i) * stride, sizeof(VkBufferView));
++            }
++            entry.bufferView = bufferView;
+             entry.type = DescriptorWriteType::BufferView;
+             bindingWrite.descriptorType = descType;
+-            auto* bufferView = gfxstream_vk_buffer_view_from_handle(entry.bufferView);
+-            entry.alive = bufferView ? bufferView->alive : std::weak_ptr<bool>();
++            auto* view = gfxstream_vk_buffer_view_from_handle(entry.bufferView);
++            entry.alive = view ? view->alive : std::weak_ptr<bool>();
++        });
++}
++
++void doEmulatedDescriptorBufferViewWriteFromTemplate(VkDescriptorType descType, uint32_t binding,
++                                                     uint32_t dstArrayElement, uint32_t count,
++                                                     const VkBufferView* bufferViews,
++                                                     ReifiedDescriptorSet* set) {
++    doEmulatedDescriptorBufferViewWriteFromTemplate(descType, binding, dstArrayElement, count,
++                                                    bufferViews, sizeof(VkBufferView), set);
++}
++
++void doEmulatedDescriptorAccelerationStructureWriteFromTemplate(
++    VkDescriptorType descType, uint32_t binding, uint32_t dstArrayElement, uint32_t count,
++    const void* accelerationStructures, size_t stride, ReifiedDescriptorSet* set) {
++    if (count > 0) {
++        set->hasPendingWrites = true;
++    }
++    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(accelerationStructures);
++    forEachDescriptorBindingElement<CopyDirection::WriteToTable>(
++        set->allWrites, binding, dstArrayElement, count,
++        [&](DescriptorBindingWrite& bindingWrite, DescriptorBindingElementWrite& entry,
++            uint32_t i) {
++            VkAccelerationStructureKHR accelerationStructure = VK_NULL_HANDLE;
++            if (bytes) {
++                memcpy(&accelerationStructure, bytes + static_cast<size_t>(i) * stride,
++                       sizeof(VkAccelerationStructureKHR));
++            }
++            entry.accelerationStructure = accelerationStructure;
++            entry.dstArrayElement = dstArrayElement + i;
++            entry.type = DescriptorWriteType::AccelerationStructure;
++            bindingWrite.descriptorType = descType;
++            entry.alive = std::weak_ptr<bool>();
++            entry.samplerAlive = std::weak_ptr<bool>();
+         });
+ }
+ 
+@@ -392,6 +481,9 @@
+                                                         const void* pData,
+                                                         ReifiedDescriptorSet* set) {
+     (void)descType;
++    if (count > 0) {
++        set->hasPendingWrites = true;
++    }
+     writeInlineUniformBlockBytes(set->allWrites, binding, dstArrayElement, pData, count);
+ }
+ 
+diff --git a/src/gfxstream/guest/vulkan_enc/DescriptorSetVirtualization.h b/src/gfxstream/guest/vulkan_enc/DescriptorSetVirtualization.h
+--- a/src/gfxstream/guest/vulkan_enc/DescriptorSetVirtualization.h
++++ b/src/gfxstream/guest/vulkan_enc/DescriptorSetVirtualization.h
+@@ -72,6 +72,7 @@
+     VkDescriptorSetLayout setLayout;
+     uint64_t poolId;
+     bool allocationPending;
++    bool hasPendingWrites;
+ 
+     // Indexed first by binding number
+     DescriptorWriteTable allWrites;
+@@ -130,16 +131,32 @@
+                                                     uint32_t dstArrayElement, uint32_t count,
+                                                     const VkDescriptorImageInfo* imageInfos,
+                                                     ReifiedDescriptorSet* set);
++void doEmulatedDescriptorImageInfoWriteFromTemplate(VkDescriptorType descType, uint32_t binding,
++                                                    uint32_t dstArrayElement, uint32_t count,
++                                                    const VkDescriptorImageInfo* imageInfos,
++                                                    size_t stride, ReifiedDescriptorSet* set);
+ 
+ void doEmulatedDescriptorBufferInfoWriteFromTemplate(VkDescriptorType descType, uint32_t binding,
+                                                      uint32_t dstArrayElement, uint32_t count,
+                                                      const VkDescriptorBufferInfo* bufferInfos,
+                                                      ReifiedDescriptorSet* set);
++void doEmulatedDescriptorBufferInfoWriteFromTemplate(VkDescriptorType descType, uint32_t binding,
++                                                     uint32_t dstArrayElement, uint32_t count,
++                                                     const VkDescriptorBufferInfo* bufferInfos,
++                                                     size_t stride, ReifiedDescriptorSet* set);
+ 
+ void doEmulatedDescriptorBufferViewWriteFromTemplate(VkDescriptorType descType, uint32_t binding,
+                                                      uint32_t dstArrayElement, uint32_t count,
+                                                      const VkBufferView* bufferViews,
+                                                      ReifiedDescriptorSet* set);
++void doEmulatedDescriptorBufferViewWriteFromTemplate(VkDescriptorType descType, uint32_t binding,
++                                                     uint32_t dstArrayElement, uint32_t count,
++                                                     const VkBufferView* bufferViews, size_t stride,
++                                                     ReifiedDescriptorSet* set);
++
++void doEmulatedDescriptorAccelerationStructureWriteFromTemplate(
++    VkDescriptorType descType, uint32_t binding, uint32_t dstArrayElement, uint32_t count,
++    const void* accelerationStructures, size_t stride, ReifiedDescriptorSet* set);
+ 
+ void doEmulatedDescriptorInlineUniformBlockFromTemplate(VkDescriptorType descType, uint32_t binding,
+                                                         uint32_t dstArrayElement, uint32_t count,
+diff --git a/src/gfxstream/guest/vulkan_enc/CommandBufferStagingStream.cpp b/src/gfxstream/guest/vulkan_enc/CommandBufferStagingStream.cpp
+--- a/src/gfxstream/guest/vulkan_enc/CommandBufferStagingStream.cpp
++++ b/src/gfxstream/guest/vulkan_enc/CommandBufferStagingStream.cpp
+@@ -112,11 +112,23 @@
+ 
+         const size_t toCopySize = m_writePos + kSyncDataSize;
+         unsigned char* copyLocation = static_cast<unsigned char*>(mem.ptr);
++
++        // Allocate the replacement first so the old contents can be copied in place
++        // without a temporary heap buffer or second copy.
++        Memory newMemory = m_alloc(size);
++        if (newMemory.ptr) {
++            memcpy(newMemory.ptr, copyLocation, toCopySize);
++            m_free(mem);
++            return newMemory;
++        }
++
++        // If the allocator is temporarily constrained, fall back to freeing the old buffer
++        // first and staging its bytes in a temporary allocation.
+         std::vector<uint8_t> tmp(copyLocation, copyLocation + toCopySize);
+         m_free(mem);
+ 
+         // get new buffer and copy previous stream data to it
+-        Memory newMemory = m_alloc(size);
++        newMemory = m_alloc(size);
+         unsigned char* newBuf = static_cast<unsigned char*>(newMemory.ptr);
+         if (!newBuf) {
+             mesa_loge("Custom allocation (%zu bytes) failed\n", size);

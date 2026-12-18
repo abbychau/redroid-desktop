@@ -1,0 +1,22 @@
+Defer Win32 subwindow repaint until after gfxstream finishes resizing.
+
+MoveWindow with repaint enabled can dispatch WM_PAINT synchronously.
+The repaint callback re-enters FrameBuffer while setupSubWindow holds
+its lock. Invalidate the client area after moving it to leave painting
+to the window's message loop.
+
+diff --git a/host/native_window/native_sub_window_win32.cpp b/host/native_window/native_sub_window_win32.cpp
+--- a/host/native_window/native_sub_window_win32.cpp
++++ b/host/native_window/native_sub_window_win32.cpp
+@@ -77,7 +77,10 @@ void destroySubWindow(EGLNativeWindowType win) { PostMessage(win, WM_CLOSE, 0, 0); }
+ 
+ int moveSubWindow(FBNativeWindowType p_parent_window, EGLNativeWindowType p_sub_window, int x,
+                   int y, int width, int height, float dpr) {
+-    BOOL ret = MoveWindow(p_sub_window, x * dpr, y * dpr, width * dpr, height * dpr, TRUE);
++    BOOL ret = MoveWindow(p_sub_window, x * dpr, y * dpr, width * dpr, height * dpr, FALSE);
++    if (ret) {
++        InvalidateRect(p_sub_window, nullptr, FALSE);
++    }
+     return ret;
+ }
+ 

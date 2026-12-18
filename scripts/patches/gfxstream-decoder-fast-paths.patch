@@ -1,0 +1,714 @@
+diff --git a/common/base/include/gfxstream/BumpPool.h b/common/base/include/gfxstream/BumpPool.h
+--- a/common/base/include/gfxstream/BumpPool.h
++++ b/common/base/include/gfxstream/BumpPool.h
+@@ -18,7 +18,6 @@
+ #include "gfxstream/Allocator.h"
+ 
+ #include <vector>
+-#include <unordered_set>
+ 
+ #include <inttypes.h>
+ 
+@@ -32,7 +31,7 @@
+ // malloc in the first pass while we find out how much data was needed.
+ class BumpPool : public Allocator {
+ public:
+-    BumpPool(size_t startingBytes = 4096) : mStorage(startingBytes / sizeof(uint64_t))  { }
++    BumpPool(size_t startingBytes = 16384) : mStorage(startingBytes / sizeof(uint64_t))  { }
+     // All memory allocated by this pool
+     // is automatically deleted when the pool
+     // is deconstructed.
+@@ -55,7 +54,7 @@
+             }
+             mTotalWantedThisGeneration += wantedSizeRoundedUp;
+             mNeedRealloc = true;
+-            mFallbackPtrs.insert(fallbackPtr);
++            mFallbackPtrs.push_back(fallbackPtr);
+             return fallbackPtr;
+         }
+         mTotalWantedThisGeneration += wantedSizeRoundedUp;
+@@ -78,7 +77,7 @@
+     }
+ private:
+     AlignedBuf<uint64_t, 8> mStorage;
+-    std::unordered_set<void*> mFallbackPtrs;
++    std::vector<void*> mFallbackPtrs;
+     size_t mAllocPos = 0;
+     size_t mTotalWantedThisGeneration = 0;
+     bool mNeedRealloc = false;
+diff --git a/host/vulkan/vk_sub_decoder.cpp b/host/vulkan/vk_sub_decoder.cpp
+--- a/host/vulkan/vk_sub_decoder.cpp
++++ b/host/vulkan/vk_sub_decoder.cpp
+@@ -407,12 +407,20 @@
+                     }
+                 }
+                 if (CC_LIKELY(vk)) {
+-                    this->on_vkCmdPipelineBarrier(
+-                        pool, snapshotApiCallHandle,
+-                        Boxed<VkCommandBuffer>::fromRaw(boxed_dispatchHandle), srcStageMask,
+-                        dstStageMask, dependencyFlags, memoryBarrierCount, pMemoryBarriers,
+-                        bufferMemoryBarrierCount, pBufferMemoryBarriers, imageMemoryBarrierCount,
+-                        pImageMemoryBarriers);
++                    if (!snapshotsEnabled() && bufferMemoryBarrierCount == 0 &&
++                        imageMemoryBarrierCount == 0) {
++                        vk->vkCmdPipelineBarrier((VkCommandBuffer)dispatchHandle, srcStageMask,
++                                                 dstStageMask, dependencyFlags,
++                                                 memoryBarrierCount, pMemoryBarriers, 0, nullptr,
++                                                 0, nullptr);
++                    } else {
++                        this->on_vkCmdPipelineBarrier(
++                            pool, snapshotApiCallHandle,
++                            Boxed<VkCommandBuffer>::fromRaw(boxed_dispatchHandle), srcStageMask,
++                            dstStageMask, dependencyFlags, memoryBarrierCount, pMemoryBarriers,
++                            bufferMemoryBarrierCount, pBufferMemoryBarriers,
++                            imageMemoryBarrierCount, pImageMemoryBarriers);
++                    }
+                 }
+                 if (snapshotsEnabled()) {
+                     this->snapshot()->vkCmdPipelineBarrier(
+@@ -579,10 +587,16 @@
+                 pipeline = unbox_VkPipeline(
+                     Boxed<VkPipeline>::fromRaw(readStreamVal<uint64_t>(readStreamPtrPtr)));
+                 if (CC_LIKELY(vk)) {
+-                    this->on_vkCmdBindPipeline(
+-                        pool, snapshotApiCallHandle,
+-                        Boxed<VkCommandBuffer>::fromRaw(boxed_dispatchHandle), pipelineBindPoint,
+-                        pipeline);
++                    if (!snapshotsEnabled() &&
++                        pipelineBindPoint != VK_PIPELINE_BIND_POINT_COMPUTE) {
++                        vk->vkCmdBindPipeline((VkCommandBuffer)dispatchHandle, pipelineBindPoint,
++                                              pipeline);
++                    } else {
++                        this->on_vkCmdBindPipeline(
++                            pool, snapshotApiCallHandle,
++                            Boxed<VkCommandBuffer>::fromRaw(boxed_dispatchHandle), pipelineBindPoint,
++                            pipeline);
++                    }
+                 }
+                 if (snapshotsEnabled()) {
+                     this->snapshot()->vkCmdBindPipeline(pool, snapshotApiCallHandle, nullptr, 0,
+@@ -872,20 +886,13 @@
+                 uint32_t offset;
+                 uint32_t size;
+                 const void* pValues;
+-                uint8_t* stack_pValues[MAX_STACK_ITEMS];
+                 layout = unbox_VkPipelineLayout(
+                     Boxed<VkPipelineLayout>::fromRaw(readStreamVal<uint64_t>(readStreamPtrPtr)));
+                 readStreamBytes(readStreamPtrPtr, &stageFlags, sizeof(VkShaderStageFlags));
+                 readStreamBytes(readStreamPtrPtr, &offset, sizeof(uint32_t));
+                 readStreamBytes(readStreamPtrPtr, &size, sizeof(uint32_t));
+-                if (size <= MAX_STACK_ITEMS) {
+-                    pValues = (void*)stack_pValues;
+-                } else {
+-                    readStream->alloc((void**)&pValues, size * sizeof(const uint8_t));
+-                }
+-                if (size > 0) {
+-                    readStreamBytes(readStreamPtrPtr, (void*)pValues, size * sizeof(const uint8_t));
+-                }
++                pValues = (const void*)readStreamPtrPtr;
++                readStreamPtrPtr += size;
+                 if (CC_LIKELY(vk)) {
+                     vk->vkCmdPushConstants((VkCommandBuffer)dispatchHandle, layout, stageFlags,
+                                            offset, size, pValues);
+@@ -908,15 +915,21 @@
+                 VkViewport stack_pViewports[MAX_STACK_ITEMS];
+                 readStreamBytes(readStreamPtrPtr, &firstViewport, sizeof(uint32_t));
+                 readStreamBytes(readStreamPtrPtr, &viewportCount, sizeof(uint32_t));
+-                if (viewportCount <= MAX_STACK_ITEMS) {
+-                    pViewports = (VkViewport*)stack_pViewports;
++                if (!snapshotsEnabled()) {
++                    pViewports = reinterpret_cast<const VkViewport*>(readStreamPtrPtr);
++                    readStreamPtrPtr += viewportCount * sizeof(VkViewport);
+                 } else {
+-                    readStream->alloc((void**)&pViewports,
+-                                      viewportCount * sizeof(const VkViewport));
+-                }
+-                for (uint32_t i = 0; i < (uint32_t)viewportCount; ++i) {
+-                    reservedunmarshal_VkViewport(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
+-                                                 (VkViewport*)(pViewports + i), readStreamPtrPtr);
++                    if (viewportCount <= MAX_STACK_ITEMS) {
++                        pViewports = (VkViewport*)stack_pViewports;
++                    } else {
++                        readStream->alloc((void**)&pViewports,
++                                          viewportCount * sizeof(const VkViewport));
++                    }
++                    for (uint32_t i = 0; i < (uint32_t)viewportCount; ++i) {
++                        reservedunmarshal_VkViewport(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
++                                                     (VkViewport*)(pViewports + i),
++                                                     readStreamPtrPtr);
++                    }
+                 }
+                 if (CC_LIKELY(vk)) {
+                     vk->vkCmdSetViewport((VkCommandBuffer)dispatchHandle, firstViewport,
+@@ -938,14 +951,20 @@
+                 VkRect2D stack_pScissors[MAX_STACK_ITEMS];
+                 readStreamBytes(readStreamPtrPtr, &firstScissor, sizeof(uint32_t));
+                 readStreamBytes(readStreamPtrPtr, &scissorCount, sizeof(uint32_t));
+-                if (scissorCount <= MAX_STACK_ITEMS) {
+-                    pScissors = (VkRect2D*)stack_pScissors;
++                if (!snapshotsEnabled()) {
++                    pScissors = reinterpret_cast<const VkRect2D*>(readStreamPtrPtr);
++                    readStreamPtrPtr += scissorCount * sizeof(VkRect2D);
+                 } else {
+-                    readStream->alloc((void**)&pScissors, scissorCount * sizeof(const VkRect2D));
+-                }
+-                for (uint32_t i = 0; i < (uint32_t)scissorCount; ++i) {
+-                    reservedunmarshal_VkRect2D(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
+-                                               (VkRect2D*)(pScissors + i), readStreamPtrPtr);
++                    if (scissorCount <= MAX_STACK_ITEMS) {
++                        pScissors = (VkRect2D*)stack_pScissors;
++                    } else {
++                        readStream->alloc((void**)&pScissors,
++                                          scissorCount * sizeof(const VkRect2D));
++                    }
++                    for (uint32_t i = 0; i < (uint32_t)scissorCount; ++i) {
++                        reservedunmarshal_VkRect2D(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
++                                                   (VkRect2D*)(pScissors + i), readStreamPtrPtr);
++                    }
+                 }
+                 if (CC_LIKELY(vk)) {
+                     vk->vkCmdSetScissor((VkCommandBuffer)dispatchHandle, firstScissor, scissorCount,
+@@ -1673,9 +1692,21 @@
+                                                       (VkDependencyInfo*)(pDependencyInfo));
+                 }
+                 if (CC_LIKELY(vk)) {
+-                    this->on_vkCmdPipelineBarrier2(
+-                        pool, snapshotApiCallHandle,
+-                        Boxed<VkCommandBuffer>::fromRaw(boxed_dispatchHandle), pDependencyInfo);
++                    if (!snapshotsEnabled() && pDependencyInfo &&
++                        pDependencyInfo->bufferMemoryBarrierCount == 0 &&
++                        pDependencyInfo->imageMemoryBarrierCount == 0) {
++                        if (vk->vkCmdPipelineBarrier2) {
++                            vk->vkCmdPipelineBarrier2((VkCommandBuffer)dispatchHandle,
++                                                      pDependencyInfo);
++                        } else if (vk->vkCmdPipelineBarrier2KHR) {
++                            vk->vkCmdPipelineBarrier2KHR((VkCommandBuffer)dispatchHandle,
++                                                         pDependencyInfo);
++                        }
++                    } else {
++                        this->on_vkCmdPipelineBarrier2(
++                            pool, snapshotApiCallHandle,
++                            Boxed<VkCommandBuffer>::fromRaw(boxed_dispatchHandle), pDependencyInfo);
++                    }
+                 }
+                 if (snapshotsEnabled()) {
+                     this->snapshot()->vkCmdPipelineBarrier2(pool, snapshotApiCallHandle, nullptr, 0,
+@@ -2035,15 +2066,21 @@
+                 const VkViewport* pViewports;
+                 VkViewport stack_pViewports[MAX_STACK_ITEMS];
+                 readStreamBytes(readStreamPtrPtr, &viewportCount, sizeof(uint32_t));
+-                if (viewportCount <= MAX_STACK_ITEMS) {
+-                    pViewports = (VkViewport*)stack_pViewports;
++                if (!snapshotsEnabled()) {
++                    pViewports = reinterpret_cast<const VkViewport*>(readStreamPtrPtr);
++                    readStreamPtrPtr += viewportCount * sizeof(VkViewport);
+                 } else {
+-                    readStream->alloc((void**)&pViewports,
+-                                      viewportCount * sizeof(const VkViewport));
+-                }
+-                for (uint32_t i = 0; i < (uint32_t)viewportCount; ++i) {
+-                    reservedunmarshal_VkViewport(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
+-                                                 (VkViewport*)(pViewports + i), readStreamPtrPtr);
++                    if (viewportCount <= MAX_STACK_ITEMS) {
++                        pViewports = (VkViewport*)stack_pViewports;
++                    } else {
++                        readStream->alloc((void**)&pViewports,
++                                          viewportCount * sizeof(const VkViewport));
++                    }
++                    for (uint32_t i = 0; i < (uint32_t)viewportCount; ++i) {
++                        reservedunmarshal_VkViewport(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
++                                                     (VkViewport*)(pViewports + i),
++                                                     readStreamPtrPtr);
++                    }
+                 }
+                 if (CC_LIKELY(vk)) {
+                     vk->vkCmdSetViewportWithCount((VkCommandBuffer)dispatchHandle, viewportCount,
+@@ -2063,14 +2100,21 @@
+                 const VkRect2D* pScissors;
+                 VkRect2D stack_pScissors[MAX_STACK_ITEMS];
+                 readStreamBytes(readStreamPtrPtr, &scissorCount, sizeof(uint32_t));
+-                if (scissorCount <= MAX_STACK_ITEMS) {
+-                    pScissors = (VkRect2D*)stack_pScissors;
++                if (!snapshotsEnabled()) {
++                    pScissors = reinterpret_cast<const VkRect2D*>(readStreamPtrPtr);
++                    readStreamPtrPtr += scissorCount * sizeof(VkRect2D);
+                 } else {
+-                    readStream->alloc((void**)&pScissors, scissorCount * sizeof(const VkRect2D));
+-                }
+-                for (uint32_t i = 0; i < (uint32_t)scissorCount; ++i) {
+-                    reservedunmarshal_VkRect2D(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
+-                                               (VkRect2D*)(pScissors + i), readStreamPtrPtr);
++                    if (scissorCount <= MAX_STACK_ITEMS) {
++                        pScissors = (VkRect2D*)stack_pScissors;
++                    } else {
++                        readStream->alloc((void**)&pScissors,
++                                          scissorCount * sizeof(const VkRect2D));
++                    }
++                    for (uint32_t i = 0; i < (uint32_t)scissorCount; ++i) {
++                        reservedunmarshal_VkRect2D(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
++                                                   (VkRect2D*)(pScissors + i),
++                                                   readStreamPtrPtr);
++                    }
+                 }
+                 if (CC_LIKELY(vk)) {
+                     vk->vkCmdSetScissorWithCount((VkCommandBuffer)dispatchHandle, scissorCount,
+@@ -3057,9 +3101,21 @@
+                                                       (VkDependencyInfo*)(pDependencyInfo));
+                 }
+                 if (CC_LIKELY(vk)) {
+-                    this->on_vkCmdPipelineBarrier2KHR(
+-                        pool, snapshotApiCallHandle,
+-                        Boxed<VkCommandBuffer>::fromRaw(boxed_dispatchHandle), pDependencyInfo);
++                    if (!snapshotsEnabled() && pDependencyInfo &&
++                        pDependencyInfo->bufferMemoryBarrierCount == 0 &&
++                        pDependencyInfo->imageMemoryBarrierCount == 0) {
++                        if (vk->vkCmdPipelineBarrier2) {
++                            vk->vkCmdPipelineBarrier2((VkCommandBuffer)dispatchHandle,
++                                                      pDependencyInfo);
++                        } else if (vk->vkCmdPipelineBarrier2KHR) {
++                            vk->vkCmdPipelineBarrier2KHR((VkCommandBuffer)dispatchHandle,
++                                                         pDependencyInfo);
++                        }
++                    } else {
++                        this->on_vkCmdPipelineBarrier2KHR(
++                            pool, snapshotApiCallHandle,
++                            Boxed<VkCommandBuffer>::fromRaw(boxed_dispatchHandle), pDependencyInfo);
++                    }
+                 }
+                 if (snapshotsEnabled()) {
+                     this->snapshot()->vkCmdPipelineBarrier2KHR(
+@@ -3831,15 +3887,21 @@
+                 const VkViewport* pViewports;
+                 VkViewport stack_pViewports[MAX_STACK_ITEMS];
+                 readStreamBytes(readStreamPtrPtr, &viewportCount, sizeof(uint32_t));
+-                if (viewportCount <= MAX_STACK_ITEMS) {
+-                    pViewports = (VkViewport*)stack_pViewports;
++                if (!snapshotsEnabled()) {
++                    pViewports = reinterpret_cast<const VkViewport*>(readStreamPtrPtr);
++                    readStreamPtrPtr += viewportCount * sizeof(VkViewport);
+                 } else {
+-                    readStream->alloc((void**)&pViewports,
+-                                      viewportCount * sizeof(const VkViewport));
+-                }
+-                for (uint32_t i = 0; i < (uint32_t)viewportCount; ++i) {
+-                    reservedunmarshal_VkViewport(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
+-                                                 (VkViewport*)(pViewports + i), readStreamPtrPtr);
++                    if (viewportCount <= MAX_STACK_ITEMS) {
++                        pViewports = (VkViewport*)stack_pViewports;
++                    } else {
++                        readStream->alloc((void**)&pViewports,
++                                          viewportCount * sizeof(const VkViewport));
++                    }
++                    for (uint32_t i = 0; i < (uint32_t)viewportCount; ++i) {
++                        reservedunmarshal_VkViewport(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
++                                                     (VkViewport*)(pViewports + i),
++                                                     readStreamPtrPtr);
++                    }
+                 }
+                 if (CC_LIKELY(vk)) {
+                     vk->vkCmdSetViewportWithCountEXT((VkCommandBuffer)dispatchHandle, viewportCount,
+@@ -3859,14 +3921,21 @@
+                 const VkRect2D* pScissors;
+                 VkRect2D stack_pScissors[MAX_STACK_ITEMS];
+                 readStreamBytes(readStreamPtrPtr, &scissorCount, sizeof(uint32_t));
+-                if (scissorCount <= MAX_STACK_ITEMS) {
+-                    pScissors = (VkRect2D*)stack_pScissors;
++                if (!snapshotsEnabled()) {
++                    pScissors = reinterpret_cast<const VkRect2D*>(readStreamPtrPtr);
++                    readStreamPtrPtr += scissorCount * sizeof(VkRect2D);
+                 } else {
+-                    readStream->alloc((void**)&pScissors, scissorCount * sizeof(const VkRect2D));
+-                }
+-                for (uint32_t i = 0; i < (uint32_t)scissorCount; ++i) {
+-                    reservedunmarshal_VkRect2D(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
+-                                               (VkRect2D*)(pScissors + i), readStreamPtrPtr);
++                    if (scissorCount <= MAX_STACK_ITEMS) {
++                        pScissors = (VkRect2D*)stack_pScissors;
++                    } else {
++                        readStream->alloc((void**)&pScissors,
++                                          scissorCount * sizeof(const VkRect2D));
++                    }
++                    for (uint32_t i = 0; i < (uint32_t)scissorCount; ++i) {
++                        reservedunmarshal_VkRect2D(readStream, VK_STRUCTURE_TYPE_MAX_ENUM,
++                                                   (VkRect2D*)(pScissors + i),
++                                                   readStreamPtrPtr);
++                    }
+                 }
+                 if (CC_LIKELY(vk)) {
+                     vk->vkCmdSetScissorWithCountEXT((VkCommandBuffer)dispatchHandle, scissorCount,
+diff --git a/host/vulkan/vk_decoder_internal_structs.h b/host/vulkan/vk_decoder_internal_structs.h
+--- a/host/vulkan/vk_decoder_internal_structs.h
++++ b/host/vulkan/vk_decoder_internal_structs.h
+@@ -759,7 +759,7 @@
+     uint32_t firstSet = 0;
+     VkPipelineLayout descriptorLayout = VK_NULL_HANDLE;
+     std::vector<VkDescriptorSet> currentDescriptorSets;
+-    std::unordered_set<VkDescriptorSet> allDescriptorSets;
++    std::vector<VkDescriptorSet> allDescriptorSets;
+     std::vector<uint32_t> dynamicOffsets;
+     std::unordered_set<HandleType> acquiredColorBuffers;
+     std::unordered_set<HandleType> releasedColorBuffers;
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -4330,6 +4330,9 @@
+             if (shadowed->optimalImageMemory != VK_NULL_HANDLE) {
+                 deviceDispatch->vkFreeMemory(device, shadowed->optimalImageMemory, nullptr);
+             }
++            if (mShadowedImageCount > 0) {
++                --mShadowedImageCount;
++            }
+             imageInfo.memoryState = std::monostate{};
+         }
+         if (!imageInfo.anbInfo) {
+@@ -4565,6 +4568,11 @@
+                     }
+                     ImageInfo movedInfo = std::move(**imageInfo);
+                     movedInfo.imageCreateInfoShallow.tiling = VK_IMAGE_TILING_LINEAR;
++                    if (std::holds_alternative<ImageInfo::ShadowedImageMemory>(
++                            movedInfo.memoryState) &&
++                        mShadowedImageCount > 0) {
++                        --mShadowedImageCount;
++                    }
+                     movedInfo.memoryState = ImageInfo::NormalImageMemory{.memory = memory};
+                     vk->vkDestroyImage(device, *image, nullptr);
+                     mImageInfo.erase(*image);
+@@ -4737,6 +4745,9 @@
+             return false;
+         }
+ 
++        if (!std::holds_alternative<ImageInfo::ShadowedImageMemory>((*imageInfo)->memoryState)) {
++            ++mShadowedImageCount;
++        }
+         (*imageInfo)->memoryState = shadowed;
+         return true;
+     }
+@@ -4782,6 +4793,10 @@
+             if (result != VK_SUCCESS) {
+                 return result;
+             }
++            if (std::holds_alternative<ImageInfo::ShadowedImageMemory>(imageInfo->memoryState) &&
++                mShadowedImageCount > 0) {
++                --mShadowedImageCount;
++            }
+             imageInfo->memoryState = ImageInfo::NormalImageMemory{.memory = memory};
+         }
+ 
+@@ -6568,49 +6583,53 @@
+                 dstDescriptorSetInfo.allWrites[dstBinding][dstArrayElement] = std::move(srcCopy);
+             }
+         }
+-        bool needEmulateWriteDescriptor = false;
+-        // c++ seems to allow for 0-size array allocation
+-        std::unique_ptr<bool[]> descriptorWritesNeedDeepCopy(new bool[descriptorWriteCount]);
++        static thread_local std::vector<uint32_t> writesNeedingDeepCopy;
++        writesNeedingDeepCopy.clear();
+         for (uint32_t i = 0; i < descriptorWriteCount; i++) {
+             const VkWriteDescriptorSet& descriptorWrite = pDescriptorWrites[i];
+-            descriptorWritesNeedDeepCopy[i] = false;
+             if (!vk_util::vk_descriptor_type_has_image_view(descriptorWrite.descriptorType)) {
+                 continue;
+             }
++            if (!descriptorWrite.pImageInfo) {
++                continue;
++            }
++            if (descriptorWrite.descriptorType != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
++                continue;
++            }
+             for (uint32_t j = 0; j < descriptorWrite.descriptorCount; j++) {
+                 const VkDescriptorImageInfo& imageInfo = descriptorWrite.pImageInfo[j];
+                 const auto* imgViewInfo = gfxstream::base::find(mImageViewInfo, imageInfo.imageView);
+                 if (!imgViewInfo) {
+                     continue;
+                 }
+-                if (descriptorWrite.descriptorType != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
+-                    continue;
+-                }
+                 const auto* samplerInfo = gfxstream::base::find(mSamplerInfo, imageInfo.sampler);
+                 if (samplerInfo && imgViewInfo->needEmulatedAlpha &&
+                     samplerInfo->needEmulatedAlpha) {
+-                    needEmulateWriteDescriptor = true;
+-                    descriptorWritesNeedDeepCopy[i] = true;
++                    writesNeedingDeepCopy.push_back(i);
+                     break;
+                 }
+             }
+         }
+-        if (!needEmulateWriteDescriptor) {
++        if (writesNeedingDeepCopy.empty()) {
+             vk->vkUpdateDescriptorSets(device, descriptorWriteCount, pDescriptorWrites,
+                                        descriptorCopyCount, pDescriptorCopies);
+             return;
+         }
+         std::list<std::unique_ptr<VkDescriptorImageInfo[]>> imageInfoPool;
+-        std::unique_ptr<VkWriteDescriptorSet[]> descriptorWrites(
+-            new VkWriteDescriptorSet[descriptorWriteCount]);
++        static thread_local std::vector<VkWriteDescriptorSet> descriptorWritesScratch;
++        auto& descriptorWrites = descriptorWritesScratch;
++        descriptorWrites.resize(descriptorWriteCount);
++        size_t nextDeepCopy = 0;
+         for (uint32_t i = 0; i < descriptorWriteCount; i++) {
+             const VkWriteDescriptorSet& srcDescriptorWrite = pDescriptorWrites[i];
+             VkWriteDescriptorSet& dstDescriptorWrite = descriptorWrites[i];
+             // Shallow copy first
+             dstDescriptorWrite = srcDescriptorWrite;
+-            if (!descriptorWritesNeedDeepCopy[i]) {
++            if (nextDeepCopy >= writesNeedingDeepCopy.size() ||
++                writesNeedingDeepCopy[nextDeepCopy] != i) {
+                 continue;
+             }
++            ++nextDeepCopy;
+             // Deep copy
+             assert(dstDescriptorWrite.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+             imageInfoPool.emplace_back(
+@@ -6669,7 +6688,7 @@
+                 }
+             }
+         }
+-        vk->vkUpdateDescriptorSets(device, descriptorWriteCount, descriptorWrites.get(),
++        vk->vkUpdateDescriptorSets(device, descriptorWriteCount, descriptorWrites.data(),
+                                    descriptorCopyCount, pDescriptorCopies);
+     }
+ 
+@@ -8031,11 +8050,10 @@
+     }
+ 
+     template <typename VkImageMemoryBarrierType>
+-    void processImageMemoryBarrierLocked(VkCommandBuffer commandBuffer,
++    void processImageMemoryBarrierLocked(CommandBufferInfo* cmdBufferInfo,
+                                          uint32_t imageMemoryBarrierCount,
+                                          const VkImageMemoryBarrierType* pImageMemoryBarriers)
+         REQUIRES(mMutex) {
+-        CommandBufferInfo* cmdBufferInfo = gfxstream::base::find(mCommandBufferInfo, commandBuffer);
+         if (!cmdBufferInfo) return;
+ 
+         for (uint32_t i = 0; i < imageMemoryBarrierCount; i++) {
+@@ -8075,6 +8093,7 @@
+     void stripExternalQueueFamilyForShadowedImagesLocked(
+         uint32_t count, const BarrierType** barriers,
+         std::vector<BarrierType>* mappedBarriers) REQUIRES(mMutex) {
++        if (mShadowedImageCount == 0) return;
+         bool needsStrip = false;
+         for (uint32_t i = 0; i < count; ++i) {
+             if ((*barriers)[i].srcQueueFamilyIndex != VK_QUEUE_FAMILY_EXTERNAL &&
+@@ -8237,9 +8256,10 @@
+     // See `ImageInfo::ShadowedImageMemory`.
+     template <typename VkImageMemoryBarrierType>
+     void syncShadowImageForImageBarriersLocked(
+-        VulkanDispatch* vk, VkCommandBuffer commandBuffer, uint32_t imageMemoryBarrierCount,
++        VulkanDispatch* vk, VkCommandBuffer commandBuffer, CommandBufferInfo* cmdBufferInfo,
++        uint32_t imageMemoryBarrierCount,
+         const VkImageMemoryBarrierType* pGuestImageMemoryBarriers) REQUIRES(mMutex) {
+-        CommandBufferInfo* cmdBufferInfo = gfxstream::base::find(mCommandBufferInfo, commandBuffer);
++        if (mShadowedImageCount == 0) return;
+         for (uint32_t i = 0; i < imageMemoryBarrierCount; i++) {
+             VkImage img = getIMBImage(pGuestImageMemoryBarriers[i]);
+             auto* imageInfo = gfxstream::base::find(mImageInfo, img);
+@@ -8361,18 +8381,23 @@
+         DeviceInfo* deviceInfo = gfxstream::base::find(mDeviceInfo, cmdBufferInfo->device);
+         if (!deviceInfo) return;
+ 
+-        processImageMemoryBarrierLocked(commandBuffer, imageMemoryBarrierCount,
++        processImageMemoryBarrierLocked(cmdBufferInfo, imageMemoryBarrierCount,
+                                         hostImageMemoryBarriers);
+-        stripExternalQueueFamilyForShadowedImagesLocked(
+-            imageMemoryBarrierCount, &hostImageMemoryBarriers, &mappedImageMemoryBarriers);
++        if (mShadowedImageCount != 0) {
++            stripExternalQueueFamilyForShadowedImagesLocked(
++                imageMemoryBarrierCount, &hostImageMemoryBarriers, &mappedImageMemoryBarriers);
++        }
+ 
+         if (!deviceInfo->emulateTextureEtc2 && !deviceInfo->emulateTextureAstc) {
+             vk->vkCmdPipelineBarrier(commandBuffer, srcStageMask, dstStageMask, dependencyFlags,
+                                      memoryBarrierCount, pMemoryBarriers, bufferMemoryBarrierCount,
+                                      pBufferMemoryBarriers, imageMemoryBarrierCount,
+                                      hostImageMemoryBarriers);
+-            syncShadowImageForImageBarriersLocked(vk, commandBuffer, imageMemoryBarrierCount,
+-                                                  guestImageMemoryBarriers);
++            if (mShadowedImageCount != 0) {
++                syncShadowImageForImageBarriersLocked(vk, commandBuffer, cmdBufferInfo,
++                                                      imageMemoryBarrierCount,
++                                                      guestImageMemoryBarriers);
++            }
+             return;
+         }
+ 
+@@ -8424,8 +8449,11 @@
+                                      pBufferMemoryBarriers, imageBarriers.size(),
+                                      imageBarriers.data());
+         }
+-        syncShadowImageForImageBarriersLocked(vk, commandBuffer, imageMemoryBarrierCount,
+-                                              guestImageMemoryBarriers);
++        if (mShadowedImageCount != 0) {
++            syncShadowImageForImageBarriersLocked(vk, commandBuffer, cmdBufferInfo,
++                                                  imageMemoryBarrierCount,
++                                                  guestImageMemoryBarriers);
++        }
+     }
+ 
+     // Conservatively converts synchronization2 stage masks for the legacy decompression path.
+@@ -8531,14 +8559,17 @@
+         DeviceInfo* deviceInfo = gfxstream::base::find(mDeviceInfo, cmdBufferInfo->device);
+         if (!deviceInfo) return;
+ 
+-        processImageMemoryBarrierLocked(commandBuffer, pDependencyInfo->imageMemoryBarrierCount,
++        processImageMemoryBarrierLocked(cmdBufferInfo,
++                                        pDependencyInfo->imageMemoryBarrierCount,
+                                         pDependencyInfo->pImageMemoryBarriers);
+ 
+         const VkImageMemoryBarrier2* hostImageMemoryBarriers =
+             pDependencyInfo->pImageMemoryBarriers;
+-        stripExternalQueueFamilyForShadowedImagesLocked(pDependencyInfo->imageMemoryBarrierCount,
+-                                                        &hostImageMemoryBarriers,
+-                                                        &mappedImageMemoryBarriers);
++        if (mShadowedImageCount != 0) {
++            stripExternalQueueFamilyForShadowedImagesLocked(
++                pDependencyInfo->imageMemoryBarrierCount, &hostImageMemoryBarriers,
++                &mappedImageMemoryBarriers);
++        }
+         if (hostImageMemoryBarriers != pDependencyInfo->pImageMemoryBarriers) {
+             mappedDependencyInfo.pImageMemoryBarriers = hostImageMemoryBarriers;
+             pDependencyInfo = &mappedDependencyInfo;
+@@ -8546,9 +8577,11 @@
+ 
+         if (!deviceInfo->emulateTextureEtc2 && !deviceInfo->emulateTextureAstc) {
+             dispatchCmdPipelineBarrier2(pDependencyInfo);
+-            syncShadowImageForImageBarriersLocked(vk, commandBuffer,
+-                                                  pDependencyInfo->imageMemoryBarrierCount,
+-                                                  guestImageMemoryBarriers);
++            if (mShadowedImageCount != 0) {
++                syncShadowImageForImageBarriersLocked(vk, commandBuffer, cmdBufferInfo,
++                                                      pDependencyInfo->imageMemoryBarrierCount,
++                                                      guestImageMemoryBarriers);
++            }
+             return;
+         }
+ 
+@@ -8595,9 +8628,11 @@
+         dependencyInfo.imageMemoryBarrierCount = static_cast<uint32_t>(imageBarriers.size());
+         dependencyInfo.pImageMemoryBarriers = imageBarriers.data();
+         dispatchCmdPipelineBarrier2(&dependencyInfo);
+-        syncShadowImageForImageBarriersLocked(vk, commandBuffer,
+-                                              pDependencyInfo->imageMemoryBarrierCount,
+-                                              guestImageMemoryBarriers);
++        if (mShadowedImageCount != 0) {
++            syncShadowImageForImageBarriersLocked(vk, commandBuffer, cmdBufferInfo,
++                                                  pDependencyInfo->imageMemoryBarrierCount,
++                                                  guestImageMemoryBarriers);
++        }
+     }
+ 
+     void on_vkCmdPipelineBarrier2KHR(gfxstream::base::BumpPool* pool,
+@@ -8638,10 +8673,12 @@
+         }
+ 
+         std::lock_guard<std::mutex> lock(mMutex);
+-        processImageMemoryBarrierLocked(commandBuffer, imageMemoryBarrierCount,
+-                                        pImageMemoryBarriers);
+-
+         CommandBufferInfo* cmdBufferInfo = gfxstream::base::find(mCommandBufferInfo, commandBuffer);
++        if (cmdBufferInfo) {
++            processImageMemoryBarrierLocked(cmdBufferInfo, imageMemoryBarrierCount,
++                                            pImageMemoryBarriers);
++        }
++
+         DeviceInfo* deviceInfo =
+             cmdBufferInfo ? gfxstream::base::find(mDeviceInfo, cmdBufferInfo->device) : nullptr;
+         if (!deviceInfo || (!deviceInfo->emulateTextureEtc2 && !deviceInfo->emulateTextureAstc)) {
+@@ -8751,10 +8788,13 @@
+         }
+ 
+         std::lock_guard<std::mutex> lock(mMutex);
+-        for (uint32_t i = 0; i < eventCount; ++i) {
+-            processImageMemoryBarrierLocked(commandBuffer,
+-                                            pDependencyInfos[i].imageMemoryBarrierCount,
+-                                            pDependencyInfos[i].pImageMemoryBarriers);
++        CommandBufferInfo* cmdBufferInfo = gfxstream::base::find(mCommandBufferInfo, commandBuffer);
++        if (cmdBufferInfo) {
++            for (uint32_t i = 0; i < eventCount; ++i) {
++                processImageMemoryBarrierLocked(cmdBufferInfo,
++                                                pDependencyInfos[i].imageMemoryBarrierCount,
++                                                pDependencyInfos[i].pImageMemoryBarriers);
++            }
+         }
+ 
+         if (vk->vkCmdWaitEvents2) {
+@@ -10000,11 +10040,14 @@
+                             }
+                             for (const auto& writes : descriptorSetInfo->allWrites) {
+                                 for (const auto& [elemIdx, write] : writes) {
++                                    if (!write.boundColorBuffer.has_value()) {
++                                        continue;
++                                    }
+                                     bool isValid = true;
+                                     for (const auto& alive : write.alives) {
+                                         isValid &= !alive.expired();
+                                     }
+-                                    if (isValid && write.boundColorBuffer.has_value()) {
++                                    if (isValid) {
+                                         acquiredColorBuffers.insert(write.boundColorBuffer.value());
+                                     }
+                                 }
+@@ -10857,8 +10900,23 @@
+             return;
+         }
+         if (needTrackAllSets) {
+-            cmdBufferInfo->allDescriptorSets.insert(pDescriptorSets,
+-                                                    pDescriptorSets + descriptorSetCount);
++            auto& trackedSets = cmdBufferInfo->allDescriptorSets;
++            for (uint32_t i = 0; i < descriptorSetCount; ++i) {
++                VkDescriptorSet set = pDescriptorSets[i];
++                if (set == VK_NULL_HANDLE) {
++                    continue;
++                }
++                bool alreadyTracked = false;
++                for (VkDescriptorSet existing : trackedSets) {
++                    if (existing == set) {
++                        alreadyTracked = true;
++                        break;
++                    }
++                }
++                if (!alreadyTracked) {
++                    trackedSets.push_back(set);
++                }
++            }
+         }
+         if (needTrackComputeRebind) {
+             cmdBufferInfo->descriptorLayout = layout;
+@@ -11863,7 +11921,9 @@
+         const uint32_t* pDescriptorWriteStartingIndices, uint32_t pendingDescriptorWriteCount,
+         const VkWriteDescriptorSet* pPendingDescriptorWrites, bool needToUnboxDescriptorSet = false)
+         REQUIRES(mMutex) {
+-        std::vector<VkDescriptorSet> setsToUpdate(descriptorSetCount, nullptr);
++        static thread_local std::vector<VkDescriptorSet> setsToUpdateScratch;
++        auto& setsToUpdate = setsToUpdateScratch;
++        setsToUpdate.assign(descriptorSetCount, VK_NULL_HANDLE);
+ 
+         bool didAlloc = false;
+ 
+@@ -11889,10 +11949,13 @@
+         }
+ 
+         if (didAlloc || needToUnboxDescriptorSet) {
+-            std::vector<VkWriteDescriptorSet> writeDescriptorSetsForHostDriver(
+-                pendingDescriptorWriteCount);
+-            memcpy(writeDescriptorSetsForHostDriver.data(), pPendingDescriptorWrites,
+-                   pendingDescriptorWriteCount * sizeof(VkWriteDescriptorSet));
++            static thread_local std::vector<VkWriteDescriptorSet> writesForHostScratch;
++            auto& writeDescriptorSetsForHostDriver = writesForHostScratch;
++            writeDescriptorSetsForHostDriver.resize(pendingDescriptorWriteCount);
++            if (pendingDescriptorWriteCount) {
++                memcpy(writeDescriptorSetsForHostDriver.data(), pPendingDescriptorWrites,
++                       pendingDescriptorWriteCount * sizeof(VkWriteDescriptorSet));
++            }
+ 
+             for (uint32_t i = 0; i < descriptorSetCount; ++i) {
+                 uint32_t writeStartIndex = pDescriptorWriteStartingIndices[i];
+@@ -13777,6 +13840,7 @@
+     bool mSnapshotsEnabled = false;
+     bool mBatchedDescriptorSetUpdateEnabled = false;
+     bool mGuestVulkanOnly = false;
++    uint32_t mShadowedImageCount = 0;
+     bool mDisableSparseBindingSupport = false;
+     bool mVkCleanupEnabled = true;
+     bool mLogging = false;

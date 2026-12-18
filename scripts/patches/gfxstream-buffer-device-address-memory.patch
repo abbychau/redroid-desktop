@@ -1,0 +1,27 @@
+Preserve the driver memory types for shader-device-address buffers.
+
+VulkanAllocateHostMemory normally inserts an external host-pointer handle
+type at buffer creation. Allocations carrying VkMemoryAllocateFlagsInfo
+already skip that import path. Requesting import support for these buffers
+nevertheless can hide legitimate memory types, including mappable VRAM on
+the tested NVIDIA Windows driver.
+
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index 29787ee..ba438bf 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -3956,7 +3956,13 @@ class VkDecoderGlobalState::Impl {
+ 
+         VkExternalMemoryBufferCreateInfo externalCI = {
+             VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+-        if (m_vkEmulation->getFeatures().VulkanAllocateHostMemory.enabled()) {
++        // Device-address allocations carry VkMemoryAllocateFlagsInfo, so the
++        // allocation planner skips the aligned host-pointer import path.
++        // Avoid imposing its narrower memory requirements on these buffers.
++        const bool usesDeviceAddress =
++            (pCreateInfo->usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0;
++        if (m_vkEmulation->getFeatures().VulkanAllocateHostMemory.enabled() &&
++            !usesDeviceAddress) {
+             localCreateInfo = *pCreateInfo;
+             // Hint that we 'may' use host allocation for this buffer. This will only be used for
+             // host visible memory.

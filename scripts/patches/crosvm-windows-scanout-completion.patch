@@ -1,0 +1,42 @@
+Complete Windows GPU surface creation when vulkan_display is disabled.
+
+The gfxstream_display-only build creates an uninitialized HostDisplayWrapper,
+but never sends it to the VirtIO GPU worker. After the window thread reports
+success, the worker waits forever on the still-open display channel.
+
+Send the wrapper for both builds. gfxstream still owns presentation in the
+gfxstream_display-only build.
+
+diff --git a/gpu_display/src/gpu_display_win/mod.rs b/gpu_display/src/gpu_display_win/mod.rs
+--- a/gpu_display/src/gpu_display_win/mod.rs
++++ b/gpu_display/src/gpu_display_win/mod.rs
+@@ -128,7 +128,6 @@ impl DisplayWin {
+         // This function should not return until surface creation finishes. Besides, we would like
+         // to know if the creation succeeds. Hence, we use channels to wait to see the result.
+         let (result_sender, result_receiver) = channel();
+-        #[allow(unused_variables)]
+         let (host_display_sender, host_display_receiver) = channel();
+ 
+         // Post a message to the WndProc thread to create the surface.
+@@ -172,17 +171,14 @@ impl DisplayWin {
+                             }
+                             None => HostDisplayWrapper::Uninitialized,
+                         };
+-                        let host_display = Arc::new(Mutex::new(host_display));
+-                        host_display_sender
+-                            .send(Arc::clone(&host_display))
+-                            .map_err(|_| {
+-                                format_err!("Failed to send vulkan display back to caller.")
+-                            })?;
+-                        host_display
++                        Arc::new(Mutex::new(host_display))
+                     };
+ 
+                     #[cfg(not(feature = "vulkan_display"))]
+                     let host_display = Arc::new(Mutex::new(HostDisplayWrapper::Uninitialized));
++                    host_display_sender
++                        .send(Arc::clone(&host_display))
++                        .map_err(|_| format_err!("Failed to send host display back to caller."))?;
+ 
+                     Surface::new(
+                         surface_id,

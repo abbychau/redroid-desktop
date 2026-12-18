@@ -1,0 +1,14 @@
+[Unit]
+Description=Expand WHPX reDroid root filesystem and finish first-boot provisioning
+After=local-fs.target systemd-remount-fs.service
+Before=docker.service redroid-gfxstream-network.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/redroid-desktop-provision
+RemainAfterExit=yes
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

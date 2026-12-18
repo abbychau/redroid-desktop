@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+container=${1:-redroid}
+interface=${2:-}
+if [[ -z $interface ]]; then
+    for candidate in /sys/class/net/*; do
+        if [[ $(basename -- "$(readlink -f -- "$candidate/device/driver" 2>/dev/null || true)") == virtio_net ]]; then
+            interface=${candidate##*/}
+            break
+        fi
+    done
+fi
+if [[ -z $interface ]]; then
+    printf '%s\n' 'No VirtIO network interface found.' >&2
+    exit 1
+fi
+
+# Configure the fixed slirp address before starting Android so the host SSH/ADB
+# forwards are reachable as soon as the guest userspace is up.
+ip link set "$interface" up
+ip addr replace 10.0.2.15/24 dev "$interface"
+ip route replace default via 10.0.2.2 dev "$interface"
+if command -v resolvectl >/dev/null; then
+    resolvectl dns "$interface" 10.0.2.3
+    resolvectl domain "$interface" '~.'
+fi
+
+# Prepare Binder/ashmem/loop/dm devices and start the reDroid container directly
+# instead of waiting for the lab validation probe service.
+modprobe loop max_loop=128
+modprobe dm_mod
+modprobe dm_verity
+modprobe binder_linux devices=binder,hwbinder,vndbinder
+modprobe ashmem_linux
+for _ in $(seq 1 50); do
+    [[ -e /dev/binder && -e /dev/hwbinder && -e /dev/vndbinder && -e /dev/ashmem && -e /dev/dri/renderD128 ]] && break
+    sleep 0.1
+done
+chmod 0666 /dev/binder /dev/hwbinder /dev/vndbinder /dev/ashmem /dev/dri/renderD128
+mountpoint -q /sys/kernel/debug || mount -t debugfs none /sys/kernel/debug
+
+running=$(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null || true)
+if [[ $running != true ]]; then
+    docker start "$container" >/dev/null
+fi
+
+address=""
+for _ in $(seq 1 100); do
+    address=$(docker inspect --format '{{(index .NetworkSettings.Networks "bridge").IPAddress}}' "$container" 2>/dev/null || true)
+    [[ -n $address ]] && break
+    sleep 0.1
+done
+if [[ -z $address ]]; then
+    printf '%s\n' "Container '$container' has no address on Docker's bridge." >&2
+    exit 1
+fi
+exec socat TCP-LISTEN:5555,bind=10.0.2.15,reuseaddr,fork "TCP:$address:5555"

@@ -1,0 +1,290 @@
+diff --git a/scripts/cereal/common/vulkanextensions.py b/scripts/cereal/common/vulkanextensions.py
+old mode 100644
+new mode 100755
+index af2c162..a1c4435
+--- a/scripts/cereal/common/vulkanextensions.py
++++ b/scripts/cereal/common/vulkanextensions.py
+@@ -119,6 +119,14 @@ SUPPORTED_DEVICE_EXTENSIONS = [
+     "VK_EXT_texture_compression_astc_hdr",
+     "VK_EXT_tooling_info",
+     "VK_EXT_ycbcr_2plane_444_formats",
++    # Ray tracing
++    "VK_KHR_acceleration_structure",
++    "VK_KHR_deferred_host_operations",
++    "VK_KHR_ray_query",
++    "VK_KHR_ray_tracing_pipeline",
++    "VK_KHR_ray_tracing_maintenance1",
++    "VK_KHR_ray_tracing_position_fetch",
++    "VK_KHR_pipeline_library",
+     # Host dispatch
+     "VK_KHR_surface",
+     "VK_KHR_swapchain",
+@@ -130,8 +138,6 @@ SUPPORTED_DEVICE_EXTENSIONS = [
+     "VK_KHR_external_semaphore_win32",
+     "VK_KHR_external_memory_win32",
+     "VK_NV_device_diagnostic_checkpoints",
+-    "VK_KHR_ray_tracing_pipeline",
+-    "VK_KHR_pipeline_library",
+     "VK_MVK_macos_surface",
+     # Android
+     "VK_ANDROID_native_buffer",
+diff --git a/scripts/cereal/common/vulkantypes.py b/scripts/cereal/common/vulkantypes.py
+old mode 100644
+new mode 100755
+index e901b6b..bfb0566
+--- a/scripts/cereal/common/vulkantypes.py
++++ b/scripts/cereal/common/vulkantypes.py
+@@ -97,7 +97,7 @@ HANDLE_INFO = {
+     "VkDescriptorSet": HandleInfo("VkDescriptorSet", "vkAllocateDescriptorSets", "vkFreeDescriptorSets"),
+     "VkDeviceMemory": HandleInfo("VkDeviceMemory", "vkAllocateMemory", ["vkFreeMemory", "vkFreeMemorySyncGOOGLE"]),
+     "VkPhysicalDevice": HandleInfo("VkPhysicalDevice", "vkEnumeratePhysicalDevices", None),
+-    "VkPipeline": HandleInfo("VkPipeline", ["vkCreateGraphicsPipelines", "vkCreateComputePipelines"], "vkDestroyPipeline"),
++    "VkPipeline": HandleInfo("VkPipeline", ["vkCreateGraphicsPipelines", "vkCreateComputePipelines", "vkCreateRayTracingPipelinesKHR"], "vkDestroyPipeline"),
+     "VkPrivateDataSlot": HandleInfo("VkPrivateDataSlot", ["vkCreatePrivateDataSlot", "vkCreatePrivateDataSlotEXT"], ["vkDestroyPrivateDataSlot", "vkDestroyPrivateDataSlotEXT"]),
+     "VkPrivateDataSlotEXT": HandleInfo("VkPrivateDataSlotEXT", ["vkCreatePrivateDataSlot", "vkCreatePrivateDataSlotEXT"], ["vkDestroyPrivateDataSlot", "vkDestroyPrivateDataSlotEXT"]),
+     "VkQueue": HandleInfo("VkQueue", ["vkGetDeviceQueue", "vkGetDeviceQueue2"], None),
+@@ -1105,7 +1105,8 @@ def hasNullOptionalStringFeature(forEachType):
+ # each of its sub-components, if any.
+ def iterateVulkanType(typeInfo: VulkanTypeInfo, vulkanType: VulkanType, forEachType):
+     if not vulkanType.isArrayOfStrings():
+-        if vulkanType.isPointerToConstPointer:
++        if vulkanType.isPointerToConstPointer and not getattr(
++                forEachType, "supportsPointerToConstPointer", False):
+             return False
+ 
+     if vulkanType.shouldSkip():
+diff --git a/scripts/cereal/counting.py b/scripts/cereal/counting.py
+old mode 100644
+new mode 100755
+index 17d4129..e91b48c
+--- a/scripts/cereal/counting.py
++++ b/scripts/cereal/counting.py
+@@ -12,6 +12,8 @@ from .wrapperdefs import ROOT_TYPE_VAR_NAME, ROOT_TYPE_PARAM
+ from .wrapperdefs import STRUCT_EXTENSION_PARAM, STRUCT_EXTENSION_PARAM_FOR_WRITE, EXTENSION_SIZE_WITH_STREAM_FEATURES_API_NAME
+ 
+ class VulkanCountingCodegen(VulkanTypeIterator):
++    supportsPointerToConstPointer = True
++
+     def __init__(self, cgen, featureBitsVar, toCountVar, countVar, rootTypeVar, prefix, forApiOutput=False, mapHandles=True, handleMapOverwrites=False, doFiltering=True):
+         self.cgen = cgen
+         self.featureBitsVar = featureBitsVar
+@@ -320,12 +322,60 @@ class VulkanCountingCodegen(VulkanTypeIterator):
+         return 0
+ 
+ 
++    def isNonStringPointerToConstPointer(self, vulkanType):
++        return vulkanType.pointerIndirectionLevels == 2 and \
++            vulkanType.isPointerToConstPointer and \
++            vulkanType.typeName != "char"
++
++    def genCompoundPointerToPointerCount(self, vulkanType, access, lenAccess):
++        self.beginFilterGuard(vulkanType)
++        if lenAccess is None:
++            lenAccess = "1"
++        loopVar = "i"
++        self.cgen.beginFor("uint32_t %s = 0" % loopVar,
++                           "%s < (uint32_t)%s" % (loopVar, lenAccess),
++                           "++%s" % loopVar)
++        self.genCount("8")
++        elemAccess = "%s[%s]" % (access, loopVar)
++        self.cgen.beginIf(elemAccess)
++        callParams = [self.featureBitsVar,
++                      self.rootTypeVar, elemAccess, self.countVar]
++        for (bindName, localName) in vulkanType.binds.items():
++            callParams.append(self.getEnvAccessExpr(localName))
++        self.cgen.funcCall(None, self.prefix + vulkanType.typeName, callParams)
++        self.cgen.endIf()
++        self.cgen.endFor()
++        self.endFilterGuard(vulkanType)
++
++    def genPrimitivePointerToPointerCount(self, vulkanType, access, lenAccess):
++        self.beginFilterGuard(vulkanType)
++        if lenAccess is None:
++            lenAccess = "1"
++        elemType = copy(vulkanType)
++        elemType.pointerIndirectionLevels = 0
++        elemType.isPointerToConstPointer = False
++        elemSize = self.cgen.sizeofExpr(elemType)
++        loopVar = "i"
++        self.cgen.beginFor("uint32_t %s = 0" % loopVar,
++                           "%s < (uint32_t)%s" % (loopVar, lenAccess),
++                           "++%s" % loopVar)
++        self.genCount("8")
++        self.cgen.beginIf("%s[%s]" % (access, loopVar))
++        self.genCount(elemSize)
++        self.cgen.endIf()
++        self.cgen.endFor()
++        self.endFilterGuard(vulkanType)
++
+     def onCompoundType(self, vulkanType):
+ 
+         access = self.exprAccessor(vulkanType)
+         lenAccess = self.lenAccessor(vulkanType)
+         lenAccessGuard = self.lenAccessorGuard(vulkanType)
+ 
++        if self.isNonStringPointerToConstPointer(vulkanType):
++            self.genCompoundPointerToPointerCount(vulkanType, access, lenAccess)
++            return
++
+         self.beginFilterGuard(vulkanType)
+ 
+         if vulkanType.pointerIndirectionLevels > 0:
+@@ -417,6 +467,10 @@ class VulkanCountingCodegen(VulkanTypeIterator):
+         lenAccess = self.lenAccessor(vulkanType)
+         lenAccessGuard = self.lenAccessorGuard(vulkanType)
+ 
++        if self.isNonStringPointerToConstPointer(vulkanType):
++            self.genPrimitivePointerToPointerCount(vulkanType, access, lenAccess)
++            return
++
+         self.beginFilterGuard(vulkanType)
+         self.doAllocSpace(vulkanType)
+ 
+diff --git a/scripts/cereal/encoder.py b/scripts/cereal/encoder.py
+old mode 100644
+new mode 100755
+index 4c81246..a71ba26
+--- a/scripts/cereal/encoder.py
++++ b/scripts/cereal/encoder.py
+@@ -299,9 +299,10 @@ def emit_parameter_encode_copy_unwrap_count(typeInfo, api, cgen, customUnwrap=No
+             # and the transform doesn't end up doing anything,
+             # don't deepcopy, just cast it.
+ 
+-            avoidDeepcopy = False
++            avoidDeepcopy = bool(getattr(origParam, "isPointerToConstPointer", False)) and \
++                origParam.typeName != "char"
+ 
+-            if origParam.pointerIndirectionLevels > 0:
++            if not avoidDeepcopy and origParam.pointerIndirectionLevels > 0:
+                 testCgen = CodeGen()
+                 genTransformsForVulkanType("sResourceTracker", origParam, lambda p: testCgen.generalAccess(p, parentVarName = None, asPtr = True), lambda p: testCgen.generalLengthAccess(p, parentVarName = None), testCgen)
+                 emit_transform(typeInfo, origParam, testCgen, variant="tohost")
+diff --git a/scripts/cereal/reservedmarshaling.py b/scripts/cereal/reservedmarshaling.py
+old mode 100644
+new mode 100755
+index c46bcc6..4b1b1dd
+--- a/scripts/cereal/reservedmarshaling.py
++++ b/scripts/cereal/reservedmarshaling.py
+@@ -22,6 +22,8 @@ from .wrapperdefs import API_PREFIX_RESERVEDUNMARSHAL
+ 
+ from .marshalingdefs import CUSTOM_MARSHAL_TYPES
+ class VulkanReservedMarshalingCodegen(VulkanTypeIterator):
++    supportsPointerToConstPointer = True
++
+     def __init__(self,
+                  cgen,
+                  variant,
+@@ -496,11 +498,72 @@ class VulkanReservedMarshalingCodegen(VulkanTypeIterator):
+         return 0
+ 
+ 
++    def isNonStringPointerToConstPointer(self, vulkanType):
++        return vulkanType.pointerIndirectionLevels == 2 and \
++            vulkanType.isPointerToConstPointer and \
++            vulkanType.typeName != "char"
++
++    def genCompoundPointerToPointerReserved(self, vulkanType, access, lenAccess):
++        self.beginFilterGuard(vulkanType)
++        if lenAccess is None:
++            lenAccess = "1"
++        if self.direction == "read":
++            # Not used for guest-only generation.
++            self.endFilterGuard(vulkanType)
++            return
++        loopVar = "i"
++        self.cgen.beginFor("uint32_t %s = 0" % loopVar,
++                           "%s < (uint32_t)%s" % (loopVar, lenAccess),
++                           "++%s" % loopVar)
++        elemAccess = "%s[%s]" % (access, loopVar)
++        markerType = copy(vulkanType)
++        markerType.pointerIndirectionLevels = 1
++        markerType.isPointerToConstPointer = False
++        self.genPrimitiveStreamCall(markerType, elemAccess)
++        self.cgen.beginIf(elemAccess)
++        callParams = [self.streamVarName, self.rootTypeVarName,
++                      "(%s*)%s" % (vulkanType.typeName, elemAccess), self.ptrVar]
++        for (bindName, localName) in vulkanType.binds.items():
++            callParams.append(self.getEnvAccessExpr(localName))
++        self.cgen.funcCall(None, self.marshalPrefix + vulkanType.typeName, callParams)
++        self.cgen.endIf()
++        self.cgen.endFor()
++        self.endFilterGuard(vulkanType)
++
++    def genPrimitivePointerToPointerReserved(self, vulkanType, access, lenAccess):
++        self.beginFilterGuard(vulkanType)
++        if lenAccess is None:
++            lenAccess = "1"
++        if self.direction == "read":
++            self.endFilterGuard(vulkanType)
++            return
++        loopVar = "i"
++        self.cgen.beginFor("uint32_t %s = 0" % loopVar,
++                           "%s < (uint32_t)%s" % (loopVar, lenAccess),
++                           "++%s" % loopVar)
++        elemAccess = "%s[%s]" % (access, loopVar)
++        markerType = copy(vulkanType)
++        markerType.pointerIndirectionLevels = 1
++        markerType.isPointerToConstPointer = False
++        self.genPrimitiveStreamCall(markerType, elemAccess)
++        self.cgen.beginIf(elemAccess)
++        elemType = copy(vulkanType)
++        elemType.pointerIndirectionLevels = 0
++        elemType.isPointerToConstPointer = False
++        self.genPrimitiveStreamCall(elemType, "*%s" % elemAccess)
++        self.cgen.endIf()
++        self.cgen.endFor()
++        self.endFilterGuard(vulkanType)
++
+     def onCompoundType(self, vulkanType):
+ 
+         access = self.exprAccessor(vulkanType)
+         lenAccess = self.lenAccessor(vulkanType)
+ 
++        if self.isNonStringPointerToConstPointer(vulkanType):
++            self.genCompoundPointerToPointerReserved(vulkanType, access, lenAccess)
++            return
++
+         self.beginFilterGuard(vulkanType)
+ 
+         if vulkanType.pointerIndirectionLevels > 0:
+@@ -655,6 +718,10 @@ class VulkanReservedMarshalingCodegen(VulkanTypeIterator):
+         lenAccess = self.lenAccessor(vulkanType)
+         lenAccessGuard = self.lenAccessorGuard(vulkanType)
+ 
++        if self.isNonStringPointerToConstPointer(vulkanType):
++            self.genPrimitivePointerToPointerReserved(vulkanType, access, lenAccess)
++            return
++
+         self.beginFilterGuard(vulkanType)
+         self.doAllocSpace(vulkanType)
+ 
+diff --git a/scripts/cereal/subdecode.py b/scripts/cereal/subdecode.py
+old mode 100644
+new mode 100755
+index ffab582..20b3196
+--- a/scripts/cereal/subdecode.py
++++ b/scripts/cereal/subdecode.py
+@@ -42,7 +42,7 @@ def emit_param_decl_for_reading(param, cgen):
+         cgen.stmt(
+             cgen.makeRichCTypeDecl(param))
+ 
+-    if param.pointerIndirectionLevels > 0:
++    if param.pointerIndirectionLevels == 1:
+         lenAccess = cgen.generalLengthAccess(param)
+         if not lenAccess:
+             lenAccess = "1"
+diff --git a/scripts/cerealgenerator.py b/scripts/cerealgenerator.py
+old mode 100644
+new mode 100755
+index 961440e..2900b9d
+--- a/scripts/cerealgenerator.py
++++ b/scripts/cerealgenerator.py
+@@ -82,8 +82,6 @@ SUPPORTED_MODULES = {
+     "VK_KHR_swapchain_maintenance1" : HOST_MODULES,
+     "VK_KHR_swapchain" : HOST_MODULES,
+     "VK_NV_device_diagnostic_checkpoints": ["goldfish_vk_dispatch"],
+-    "VK_KHR_ray_tracing_pipeline": ["goldfish_vk_dispatch"],
+-    "VK_KHR_pipeline_library": HOST_MODULES,
+ }
+ 
+ # These modules will be used when the feature is not supported.

@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Expand the root partition/filesystem after the launcher grows the raw disk,
+# then record the first-boot provisioning completion marker.
+root_source=$(findmnt -n -o SOURCE / | head -n1)
+root_name=$(basename "$root_source")
+if [[ -r /sys/class/block/$root_name/partition ]]; then
+    partnum=$(<"/sys/class/block/$root_name/partition")
+    parent=$(lsblk -no PKNAME "$root_source" 2>/dev/null | head -n1 || true)
+    if [[ -n ${parent:-} && -b /dev/$parent ]]; then
+        growpart "/dev/$parent" "$partnum" >/dev/null 2>&1 || true
+        partx -u "/dev/$parent" >/dev/null 2>&1 || true
+    fi
+fi
+resize2fs "$root_source" >/dev/null 2>&1 || true
+
+if [[ ! -f /var/lib/redroid-desktop/provisioned ]]; then
+    install -d -m 0755 /var/lib/redroid-desktop
+    install -d -m 0711 /var/lib/docker/volumes/redroid-venus-validation/_data 2>/dev/null || true
+    date -u +%Y-%m-%dT%H:%M:%SZ > /var/lib/redroid-desktop/provisioned
+fi

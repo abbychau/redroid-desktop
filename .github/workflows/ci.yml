@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      REDROID_ALLOW_INCOMPLETE_PAYLOAD: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Check Rust formatting
+        run: cargo fmt --check
+      - name: Check shell script syntax
+        shell: bash
+        run: bash -n scripts/*.sh
+      - name: Run Rust tests
+        run: cargo test --locked
+      - name: Build release executable
+        run: cargo build --locked --release

@@ -1,0 +1,2 @@
+*.sh text eol=lf
+scripts/patches/mesa-wsl-virgl-*.patch text eol=lf

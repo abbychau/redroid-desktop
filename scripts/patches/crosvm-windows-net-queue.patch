@@ -1,0 +1,13 @@
+diff --git a/devices/device_virtio_net/src/vhost_user/sys/windows.rs b/devices/device_virtio_net/src/vhost_user/sys/windows.rs
+index cabf446..6cd2352 100644
+--- a/devices/device_virtio_net/src/vhost_user/sys/windows.rs
++++ b/devices/device_virtio_net/src/vhost_user/sys/windows.rs
+@@ -162,7 +162,7 @@ pub(crate) fn start_queue<T: 'static + IntoAsync + TapT>(
+     queue: virtio::Queue,
+     _mem: GuestMemory,
+ ) -> anyhow::Result<()> {
+-    if backend.workers.get(idx).is_some() {
++    if backend.workers.get(idx).is_some_and(Option::is_some) {
+         warn!("Starting new queue handler without stopping old handler");
+         backend.stop_queue(idx)?;
+     }

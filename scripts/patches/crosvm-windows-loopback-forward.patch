@@ -1,0 +1,174 @@
+Add Windows loopback forwarding for the reDroid SSH and ADB endpoints.
+
+Optional broker environment variables REDROID_SSH_FORWARD_PORT and
+REDROID_ADB_FORWARD_PORT bind 127.0.0.1 and target ports 22 and 5555 on
+the crosvm guest at 10.0.2.15. Guest access to Windows loopback remains
+controlled by the upstream crosvm feature and is not needed for forwarding.
+
+diff --git a/net_util/src/slirp.rs b/net_util/src/slirp.rs
+index 3a89e83..dbfc120 100644
+--- a/net_util/src/slirp.rs
++++ b/net_util/src/slirp.rs
+@@ -32,6 +32,8 @@ pub enum SlirpError {
+     BrokenPipe(std::io::Error),
+     #[error("failed to clone object: {0}")]
+     CloneFailed(std::io::Error),
++    #[error("failed to forward Windows loopback TCP port {0}")]
++    LoopbackForwardFailed(u16),
+     #[error("overlapped operation failed: {0}")]
+     OverlappedError(std::io::Error),
+     /// Error encountered while in a Slirp related poll operation.
+@@ -50,6 +52,7 @@ impl SlirpError {
+         match self {
+             SlirpError::BrokenPipe(e) => SysError::new(e.raw_os_error().unwrap_or_default()),
+             SlirpError::CloneFailed(e) => SysError::new(e.raw_os_error().unwrap_or_default()),
++            SlirpError::LoopbackForwardFailed(_) => SysError::last(),
+             SlirpError::OverlappedError(e) => SysError::new(e.raw_os_error().unwrap_or_default()),
+             SlirpError::SlirpIOPollError(e) => SysError::new(e.raw_os_error().unwrap_or_default()),
+             SlirpError::SlirpPollError(e) => *e,
+diff --git a/net_util/src/slirp/sys/windows.rs b/net_util/src/slirp/sys/windows.rs
+index 6108ae7..2092d6d 100644
+--- a/net_util/src/slirp/sys/windows.rs
++++ b/net_util/src/slirp/sys/windows.rs
+@@ -77,6 +77,7 @@ impl Slirp {
+                     slirp_pipe,
+                     shutdown_event,
+                     disable_access_to_host,
++                    &[],
+                     #[cfg(any(feature = "slirp-ring-capture", feature = "slirp-debug"))]
+                     slirp_capture_file_clone,
+                 )
+@@ -116,6 +117,7 @@ impl Slirp {
+     pub fn run_slirp_process(
+         slirp_pipe: PipeConnection,
+         shutdown_event: Event,
++        loopback_forwards: &[(u16, u16)],
+         #[cfg(any(feature = "slirp-ring-capture", feature = "slirp-debug"))]
+         mut slirp_capture_file: Option<String>,
+     ) {
+@@ -135,6 +137,7 @@ impl Slirp {
+             slirp_pipe,
+             shutdown_event,
+             disable_access_to_host,
++            loopback_forwards,
+             #[cfg(any(feature = "slirp-ring-capture", feature = "slirp-debug"))]
+             slirp_capture_file.take(),
+         ) {
+@@ -341,6 +344,7 @@ impl IntoAsync for Slirp {}
+ #[derive(Serialize, Deserialize, Debug)]
+ pub struct SlirpStartupConfig {
+     pub slirp_pipe: PipeConnection,
++    pub loopback_forwards: Vec<(u16, u16)>,
+     pub shutdown_event: Event,
+     #[cfg(any(feature = "slirp-ring-capture", feature = "slirp-debug"))]
+     pub slirp_capture_file: Option<String>,
+diff --git a/net_util/src/slirp/sys/windows/handler.rs b/net_util/src/slirp/sys/windows/handler.rs
+index 8413e8d..fa85385 100644
+--- a/net_util/src/slirp/sys/windows/handler.rs
++++ b/net_util/src/slirp/sys/windows/handler.rs
+@@ -529,6 +529,7 @@ pub fn start_slirp(
+     host_pipe: PipeConnection,
+     shutdown_event: Event,
+     disable_access_to_host: bool,
++    loopback_forwards: &[(u16, u16)],
+     #[cfg(any(feature = "slirp-ring-capture", feature = "slirp-debug"))] slirp_capture_file: Option<
+         String,
+     >,
+@@ -544,6 +545,9 @@ pub fn start_slirp(
+         #[cfg(any(feature = "slirp-ring-capture", feature = "slirp-debug"))]
+         slirp_capture_file,
+     )?;
++    for &(host_port, guest_port) in loopback_forwards {
++        context.add_loopback_forward(host_port, Ipv4Addr::new(10, 0, 2, 15), guest_port)?;
++    }
+     let shutdown_event_handle = shutdown_event.as_raw_descriptor();
+ 
+     // Stack data for the poll function.
+@@ -888,6 +892,7 @@ mod tests {
+             host_pipe,
+             event_fd.try_clone().unwrap(),
+             /* disable_access_to_host= */ false,
++            &[],
+             #[cfg(any(feature = "slirp-ring-capture", feature = "slirp-debug"))]
+             None,
+         )
+@@ -949,6 +954,7 @@ mod tests {
+                 host_pipe,
+                 shutdown_receiver,
+                 /* disable_access_to_host= */ false,
++                &[],
+                 #[cfg(any(feature = "slirp-ring-capture", feature = "slirp-debug"))]
+                 None,
+             )
+diff --git a/src/crosvm/sys/windows/broker.rs b/src/crosvm/sys/windows/broker.rs
+index be1885e..315060f 100644
+--- a/src/crosvm/sys/windows/broker.rs
++++ b/src/crosvm/sys/windows/broker.rs
+@@ -1470,8 +1470,20 @@ fn start_up_net_backend(
+         .send(&slirp_child_startup_args)
+         .unwrap();
+ 
++    let loopback_forwards = [
++        ("REDROID_ADB_FORWARD_PORT", 5555),
++        ("REDROID_SSH_FORWARD_PORT", 22),
++    ]
++    .into_iter()
++    .filter_map(|(variable, guest_port)| {
++        let host_port = std::env::var(variable).ok()?.parse::<u16>().ok()?;
++        (host_port >= 1024).then_some((host_port, guest_port))
++    })
++    .collect();
++
+     let slirp_config = SlirpStartupConfig {
+         slirp_pipe: host_pipe,
++        loopback_forwards,
+         shutdown_event: slirp_kill_event
+             .try_clone()
+             .expect("Failed to clone slirp kill event."),
+diff --git a/src/sys/windows/main.rs b/src/sys/windows/main.rs
+index fc7eae9..ed6b807 100644
+--- a/src/sys/windows/main.rs
++++ b/src/sys/windows/main.rs
+@@ -68,6 +68,7 @@ pub(crate) fn run_slirp(args: RunSlirpCommand) -> Result<()> {
+     net_util::Slirp::run_slirp_process(
+         slirp_config.slirp_pipe,
+         slirp_config.shutdown_event,
++        &slirp_config.loopback_forwards,
+         #[cfg(any(feature = "slirp-ring-capture", feature = "slirp-debug"))]
+         slirp_config.slirp_capture_file,
+     );
+diff --git a/third_party/libslirp-rs/src/context.rs b/third_party/libslirp-rs/src/context.rs
+index 11c12f4..bb7d06a 100644
+--- a/third_party/libslirp-rs/src/context.rs
++++ b/third_party/libslirp-rs/src/context.rs
+@@ -543,6 +543,30 @@ impl<H: CallbackHandler> Context<H> {
+         Ok(ret)
+     }
+ 
++    /// Forward a Windows loopback TCP port to a guest TCP port.
++    pub fn add_loopback_forward(
++        &mut self,
++        host_port: u16,
++        guest_address: Ipv4Addr,
++        guest_port: u16,
++    ) -> Result<()> {
++        // SAFETY: self.slirp is a live context and the addresses are passed by value.
++        let result = unsafe {
++            slirp_add_hostfwd(
++                self.slirp,
++                0,
++                Ipv4Addr::LOCALHOST.into(),
++                host_port.into(),
++                guest_address.into(),
++                guest_port.into(),
++            )
++        };
++        if result != 0 {
++            return Err(Error::Slirp(SlirpError::LoopbackForwardFailed(host_port)));
++        }
++        Ok(())
++    }
++
+     /// Reads from the guest & injects into Slirp. This method reads until an error is encountered
+     /// or io::ErrorKind::WouldBlock is returned by the callback_handler's read_from_guest.
+     pub fn handle_guest_input(&mut self) -> Result<()> {

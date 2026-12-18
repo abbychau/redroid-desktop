@@ -1,0 +1,13 @@
+[Unit]
+Description=Windows reDroid guest network
+After=docker.service
+Requires=docker.service
+ConditionKernelCommandLine=redroid_desktop=1
+
+[Service]
+ExecStart=/usr/local/sbin/redroid-gfxstream-network redroid-gfxstream-minigbm
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

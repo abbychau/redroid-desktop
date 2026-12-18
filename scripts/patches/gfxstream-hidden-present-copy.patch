@@ -1,0 +1,159 @@
+--- a/host/vulkan/display_surface_vk.h
++++ b/host/vulkan/display_surface_vk.h
+@@ -34,12 +34,26 @@
+ 
+    VkSurfaceKHR getSurface() const { return mSurface; }
+ 
++#if defined(_WIN32)
++    // True when the host window cannot be seen by the user (hidden, minimized,
++    // or destroyed). Presentation can be skipped in that case.
++    bool isWindowHiddenOrMinimized() const;
++#endif
++
+   private:
+-   DisplaySurfaceVk(const VulkanDispatch& vk, VkInstance vkInstance, VkSurfaceKHR vkSurface);
++   DisplaySurfaceVk(const VulkanDispatch& vk, VkInstance vkInstance, VkSurfaceKHR vkSurface
++#if defined(_WIN32)
++                    ,
++                    FBNativeWindowType window
++#endif
++   );
+ 
+    const VulkanDispatch& mVk;
+    VkInstance mInstance = VK_NULL_HANDLE;
+    VkSurfaceKHR mSurface = VK_NULL_HANDLE;
++#if defined(_WIN32)
++   FBNativeWindowType mWindow = nullptr;
++#endif
+ };
+ 
+ }  // namespace vk
+--- a/host/vulkan/display_surface_vk.cpp
++++ b/host/vulkan/display_surface_vk.cpp
+@@ -103,12 +103,35 @@
+     }
+ 
+     GFXSTREAM_VERBOSE("Created native vulkan surface");
+-    return std::unique_ptr<DisplaySurfaceVk>(new DisplaySurfaceVk(vk, instance, surface));
++    return std::unique_ptr<DisplaySurfaceVk>(
++        new DisplaySurfaceVk(vk, instance, surface
++#if defined(_WIN32)
++                             ,
++                             window
++#endif
++                             ));
+ }
+ 
+ DisplaySurfaceVk::DisplaySurfaceVk(const VulkanDispatch& vk, VkInstance instance,
+-                                   VkSurfaceKHR surface)
+-    : mVk(vk), mInstance(instance), mSurface(surface) {}
++                                   VkSurfaceKHR surface
++#if defined(_WIN32)
++                                   ,
++                                   FBNativeWindowType window
++#endif
++                                   )
++    : mVk(vk), mInstance(instance), mSurface(surface)
++#if defined(_WIN32)
++      ,
++      mWindow(window)
++#endif
++{
++}
++
++#if defined(_WIN32)
++bool DisplaySurfaceVk::isWindowHiddenOrMinimized() const {
++    return !mWindow || !IsWindow(mWindow) || !IsWindowVisible(mWindow) || IsIconic(mWindow);
++}
++#endif
+ 
+ DisplaySurfaceVk::~DisplaySurfaceVk() {
+     if (mSurface != VK_NULL_HANDLE) {
+--- a/host/vulkan/display_vk.h
++++ b/host/vulkan/display_vk.h
+@@ -68,6 +68,10 @@
+ 
+     PostResult post(const Post& postCmd);
+ 
++    // Whether the bound host surface is hidden/minimized so display presentation
++    // (swapchain acquire, GPU copy/blit, present) can be skipped.
++    bool shouldSkipPresentation() const;
++
+     void drainQueues();
+     void clear();
+ 
+--- a/host/vulkan/display_vk.cpp
++++ b/host/vulkan/display_vk.cpp
+@@ -126,6 +126,19 @@
+     ERR_ONCE("DisplayVk::%s: Unimplemented", __func__);
+ }
+ 
++bool DisplayVk::shouldSkipPresentation() const {
++#if defined(_WIN32)
++    const auto* surface = getBoundSurface();
++    if (!surface) {
++        return true;
++    }
++    const auto* surfaceVk = static_cast<const DisplaySurfaceVk*>(surface->getImpl());
++    return surfaceVk && surfaceVk->isWindowHiddenOrMinimized();
++#else
++    return false;
++#endif
++}
++
+ void DisplayVk::bindToSurfaceImpl(DisplaySurface* surface) { m_needToRecreateSwapChain = true; }
+ 
+ void DisplayVk::surfaceUpdated(DisplaySurface* surface) { m_needToRecreateSwapChain = true; }
+@@ -602,6 +615,29 @@
+         VkFormat displayBufferFormat = sourceImageInfoVk->imageCreateInfoShallow.format;
+         VkImageTiling displayBufferTiling = sourceImageInfoVk->imageCreateInfoShallow.tiling;
+ 
++        const VkExtent3D sourceExtent = sourceImageInfoVk->imageCreateInfoShallow.extent;
++        if (displayBufferFormat == m_swapChainStateVk->getFormat() &&
++            sourceExtent.width == swapchainImageExtent.width &&
++            sourceExtent.height == swapchainImageExtent.height &&
++            sourceExtent.depth == 1) {
++            // Same size and format: a copy avoids the filtering/scale work of a blit.
++            const VkImageCopy region = {
++                .srcSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++                                   .mipLevel = 0,
++                                   .baseArrayLayer = 0,
++                                   .layerCount = 1},
++                .srcOffset = {0, 0, 0},
++                .dstSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++                                   .mipLevel = 0,
++                                   .baseArrayLayer = 0,
++                                   .layerCount = 1},
++                .dstOffset = {0, 0, 0},
++                .extent = {sourceExtent.width, sourceExtent.height, 1},
++            };
++            m_vk.vkCmdCopyImage(cmdBuff, sourceImageInfoVk->image,
++                                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, currentSwapchainImage,
++                                currentSwapchainLayout, 1, &region);
++        } else {
+         VkFilter filter = VK_FILTER_NEAREST;
+         VkFormatFeatureFlags displayBufferFormatFeatures =
+             getFormatFeatures(displayBufferFormat, displayBufferTiling);
+@@ -626,6 +662,7 @@
+         }
+         m_vk.vkCmdBlitImage(cmdBuff, sourceImageInfoVk->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                             currentSwapchainImage, currentSwapchainLayout, 1, &region, filter);
++        }
+     } else {
+         // Use immediate drawImage call to render the images
+         if (currentSwapchainLayout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+--- a/host/vulkan/post_worker_vk.cpp
++++ b/host/vulkan/post_worker_vk.cpp
+@@ -56,6 +56,12 @@
+         GFXSTREAM_FATAL("PostWorker missing DisplayVk.");
+     }
+ 
++    if (m_displayVk->shouldSkipPresentation()) {
++        // The host window is hidden/minimized: skip the swapchain GPU copy/blit
++        // and present, and complete immediately so the guest can keep framing.
++        return completedFuture;
++    }
++
+     std::vector<std::unique_ptr<ColorBufferVkImageInfo>> borrowedImages;
+     std::vector<IColorBufferRef> colorBufferRefs;
+     DisplayVk::Post postCmd;

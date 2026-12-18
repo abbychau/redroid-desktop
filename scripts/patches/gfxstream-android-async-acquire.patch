@@ -1,0 +1,175 @@
+Adapt gfxstream ea1439df5e8bd079248d2e5eabf18db4010aa32b to Ika 261116.
+
+Ika 261116 does not read VkResult replies from vkAcquireImageANDROID,
+vkResetFences, or vkResetCommandPool. Keep the default exchange synchronous.
+Opt in to the complete profile with ANDROID_GFXSTREAM_IKA_261116=1.
+
+The ASG sleep handshake rechecks the ring after publishing NEED_NOTIFY,
+because Ika only sends a ping when it observes a sleeping host. The Ika
+profile polls for up to 200 us before that handshake to reduce VMM pings
+between commands in a burst.
+
+Based on the async reset and ASG handshake fixes from Ika 261116:
+https://github.com/DesktopECHO/ika/tree/261116/src/base/cvd/build_external/gfxstream
+
+diff --git a/host/ring_stream.cpp b/host/ring_stream.cpp
+index e726a65..a685671 100644
+--- a/host/ring_stream.cpp
++++ b/host/ring_stream.cpp
+@@ -18,6 +18,7 @@
+ #include <memory.h>
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <cstring>
+ 
+ #include "gfxstream/host/dma_device.h"
+@@ -271,6 +272,11 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
+     uint32_t ringAvailable = 0;
+     uint32_t ringLargeXferAvailable = 0;
+ 
++    static const bool pollBeforeSleep =
++        gfxstream::base::getEnvironmentVariable("ANDROID_GFXSTREAM_IKA_261116") == "1";
++    using Clock = std::chrono::steady_clock;
++    constexpr auto kPollWindow = std::chrono::microseconds(200);
++    Clock::time_point idleDeadline;
+     const uint32_t maxSpins = 30;
+     uint32_t spins = 0;
+     bool inLargeXfer = true;
+@@ -314,6 +320,7 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
+         auto ptrEnd = dst + wanted;
+ 
+         if (ringAvailable) {
++            idleDeadline = {};
+             inLargeXfer = false;
+             uint32_t transferMode =
+                 mContext.ring_config->transfer_mode;
+@@ -335,6 +342,7 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
+                     break;
+             }
+         } else if (ringLargeXferAvailable) {
++            idleDeadline = {};
+             type3Read(ringLargeXferAvailable,
+                       &count, &current, ptrEnd);
+             inLargeXfer = true;
+@@ -350,10 +358,22 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
+                 inLargeXfer = false;
+             }
+ 
+-            if (++spins < maxSpins) {
+-                ring_buffer_yield();
+-                continue;
++            if (pollBeforeSleep) {
++                // Keep consuming bursts on this render thread before requiring a VMM ping.
++                const auto now = Clock::now();
++                if (idleDeadline == Clock::time_point{}) {
++                    idleDeadline = now + kPollWindow;
++                }
++                if (now < idleDeadline) {
++                    ring_buffer_yield();
++                    continue;
++                }
++                idleDeadline = {};
+             } else {
++                if (++spins < maxSpins) {
++                    ring_buffer_yield();
++                    continue;
++                }
+                 spins = 0;
+             }
+ 
+@@ -367,9 +387,17 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
+                 return nullptr;
+             }
+ 
+-            ++mUnavailableReadCount;
+-            if (mUnavailableReadCount >= kMaxUnavailableReads) {
+-                *(mContext.host_state) = ASG_HOST_STATE_NEED_NOTIFY;
++            if (pollBeforeSleep || ++mUnavailableReadCount >= kMaxUnavailableReads) {
++                // Publish the sleep state before checking both command rings again.
++                // The guest may have skipped its ping after seeing CAN_CONSUME.
++                __atomic_store_n(mContext.host_state, ASG_HOST_STATE_NEED_NOTIFY, __ATOMIC_SEQ_CST);
++                if (ring_buffer_available_read(mContext.to_host, nullptr) ||
++                    ring_buffer_available_read(mContext.to_host_large_xfer.ring,
++                                               &mContext.to_host_large_xfer.view)) {
++                    __atomic_store_n(mContext.host_state, ASG_HOST_STATE_CAN_CONSUME,
++                                     __ATOMIC_RELEASE);
++                    continue;
++                }
+ 
+                 bool sleeping = false;
+                 do {
+diff --git a/host/vulkan/vk_decoder.cpp b/host/vulkan/vk_decoder.cpp
+index efd2535..e6204e8 100644
+--- a/host/vulkan/vk_decoder.cpp
++++ b/host/vulkan/vk_decoder.cpp
+@@ -59,6 +59,16 @@ namespace gfxstream {
+ namespace host {
+ namespace vk {
+ 
++namespace {
++
++bool usesIka261116VulkanProtocol() {
++    static const bool enabled =
++        gfxstream::base::getEnvironmentVariable("ANDROID_GFXSTREAM_IKA_261116") == "1";
++    return enabled;
++}
++
++}  // namespace
++
+ class VkDecoder::Impl {
+    public:
+     Impl()
+@@ -2198,8 +2208,13 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
+                 if ((vkResetFences_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+-                vkStream->write(&vkResetFences_VkResult_return, sizeof(VkResult));
+-                vkStream->commitWrite();
++                if (!usesIka261116VulkanProtocol()) {
++                    vkStream->write(&vkResetFences_VkResult_return, sizeof(VkResult));
++                    vkStream->commitWrite();
++                } else if (vkResetFences_VkResult_return != VK_SUCCESS) {
++                    GFXSTREAM_ERROR("Asynchronous vkResetFences failed with VkResult %d",
++                                    vkResetFences_VkResult_return);
++                }
+                 if (m_snapshotsEnabled) {
+                     m_state->snapshot()->vkResetFences(&m_pool, snapshotApiCallHandle, packet,
+                                                        packetLen, vkResetFences_VkResult_return,
+@@ -3077,8 +3092,13 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
+                 if ((vkResetCommandPool_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+-                vkStream->write(&vkResetCommandPool_VkResult_return, sizeof(VkResult));
+-                vkStream->commitWrite();
++                if (!usesIka261116VulkanProtocol()) {
++                    vkStream->write(&vkResetCommandPool_VkResult_return, sizeof(VkResult));
++                    vkStream->commitWrite();
++                } else if (vkResetCommandPool_VkResult_return != VK_SUCCESS) {
++                    GFXSTREAM_ERROR("Asynchronous vkResetCommandPool failed with VkResult %d",
++                                    vkResetCommandPool_VkResult_return);
++                }
+                 if (m_snapshotsEnabled) {
+                     m_state->snapshot()->vkResetCommandPool(
+                         &m_pool, snapshotApiCallHandle, packet, packetLen,
+@@ -16554,8 +16574,18 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
+                 if ((vkAcquireImageANDROID_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+-                vkStream->write(&vkAcquireImageANDROID_VkResult_return, sizeof(VkResult));
+-                vkStream->commitWrite();
++                // Some Android guests send this opcode without reading a reply.
++                // Keep the synchronous wire format unless the VM opts in to that guest ABI.
++                static const bool asyncAcquireImage =
++                    gfxstream::base::getEnvironmentVariable("ANDROID_GFXSTREAM_ASYNC_ACQUIRE_IMAGE") ==
++                    "1";
++                if (!asyncAcquireImage && !usesIka261116VulkanProtocol()) {
++                    vkStream->write(&vkAcquireImageANDROID_VkResult_return, sizeof(VkResult));
++                    vkStream->commitWrite();
++                } else if (vkAcquireImageANDROID_VkResult_return != VK_SUCCESS) {
++                    GFXSTREAM_ERROR("Asynchronous vkAcquireImageANDROID failed with VkResult %d",
++                                    vkAcquireImageANDROID_VkResult_return);
++                }
+                 if (m_snapshotsEnabled) {
+                     m_state->snapshot()->vkAcquireImageANDROID(
+                         &m_pool, snapshotApiCallHandle, packet, packetLen,
